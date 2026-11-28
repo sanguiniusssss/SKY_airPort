@@ -101,26 +101,34 @@ int main(void)
   MX_GPIO_Init();
   MX_DMA_Init();
   MX_ADC1_Init();
-  MX_CAN1_Init();
-  MX_CAN2_Init();
-  MX_SPI1_Init();
-  MX_TIM4_Init();
-  MX_USART3_UART_Init();
-  MX_RNG_Init();
-  MX_RTC_Init();
+  /* 机场项目: 停用 CAN/SPI1/SPI2/DAC/I2C，腾出引脚给编码器与步进 */
+  // MX_CAN1_Init();
+  // MX_CAN2_Init();
+  // MX_SPI1_Init();   /* 腾 PB3/PB4 给编码器2/3 */
+  // MX_SPI2_Init();   /* 腾 PB13/PB14/PB15 给 DIR3/Z1/Z2 */
+  // MX_I2C2_Init();   /* 腾 DMA1_S2 给 UART4_RX */
+  // MX_I2C3_Init();
+  // MX_DAC_Init();    /* 腾 PA5 给 STEP1 */
+  /* 编码器 QEI */
   MX_TIM1_Init();
+  MX_TIM2_Init();
+  MX_TIM3_Init();
+  MX_TIM4_Init();
+  /* 步进 STEP PWM */
+  MX_TIM8_Init();
+  MX_TIM9_Init();
   MX_TIM10_Init();
+  MX_TIM11_Init();
+  /* 串口 6 路 */
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
+  MX_USART3_UART_Init();
   MX_UART4_Init();
   MX_UART5_Init();
   MX_USART6_UART_Init();
-  /* 机场项目不使用 I2C2；其 RX 占用的 DMA1_Stream2 让给 UART4_RX */
-  // MX_I2C2_Init();
-  MX_I2C3_Init();
-  MX_SPI2_Init();
+  MX_RNG_Init();
+  MX_RTC_Init();
   MX_CRC_Init();
-  MX_DAC_Init();
   /* USER CODE BEGIN 2 */
 	RobotInit(); // 唯一的初始化函数
   LOGINFO("[main] SystemInit() and RobotInit() done");

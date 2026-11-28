@@ -33,6 +33,18 @@
 static void PortSelfTestTask(void const *argument);
 #endif
 
+/* 机场模式下的周期任务: 200Hz 跑机场决策 */
+__attribute__((noreturn)) static void StartAirportTask(void const *argument)
+{
+    (void)argument;
+    LOGINFO("[airport] Airport Task Start");
+    for (;;)
+    {
+        AirportDecisionTask();
+        osDelay(5); // 200Hz
+    }
+}
+
 void RobotInit()
 {
     // 关闭中断,防止在初始化过程中发生中断
@@ -61,25 +73,13 @@ void RobotInit()
     __enable_irq();
     return;
 #else
-#if defined(ONE_BOARD) || defined(GIMBAL_BOARD)
-
-    GimbalInit();
-     ShootInit();
-    //UpperInit();
-      RobotCMDInit();
+    /* 机场模式: 只做机场应用初始化(注册 4 台带编码器步进电机 + 裁判感知),
+       不再初始化机器人云台/底盘/发射(它们依赖已停用的 SPI1/CAN/TIM1/TIM4)。 */
     AirportDecisionInit();
-#endif
 
-#if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
-    ChassisInit();
+    osThreadDef(airport, StartAirportTask, osPriorityAboveNormal, 0, 1024);
+    osThreadCreate(osThread(airport), NULL);
 
-
-
-#endif
-
-    OSTaskInit(); // 创建基础任务
-
-    // 初始化完成,开启中断
     __enable_irq();
 #endif // PORT_SELFTEST
 }

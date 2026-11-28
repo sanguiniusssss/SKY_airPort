@@ -57,29 +57,43 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define MAG_RST_Pin GPIO_PIN_6
-#define MAG_RST_GPIO_Port GPIOE
-#define IMU_TEMP_Pin GPIO_PIN_8
-#define IMU_TEMP_GPIO_Port GPIOB
-#define INT_MAG_Pin GPIO_PIN_3
-#define INT_MAG_GPIO_Port GPIOE
-#define INT_MAG_EXTI_IRQn EXTI3_IRQn
-#define BUZZER_Pin GPIO_PIN_14
-#define BUZZER_GPIO_Port GPIOD
-#define KEY_Pin GPIO_PIN_0
-#define KEY_GPIO_Port GPIOA
+/* BMI088(仍编译) CS 保持 */
 #define CS1_ACCEL_Pin GPIO_PIN_4
 #define CS1_ACCEL_GPIO_Port GPIOA
-#define INT_ACC_Pin GPIO_PIN_4
-#define INT_ACC_GPIO_Port GPIOC
-#define INT_ACC_EXTI_IRQn EXTI4_IRQn
-#define INT_GYRO_Pin GPIO_PIN_5
-#define INT_GYRO_GPIO_Port GPIOC
-#define INT_GYRO_EXTI_IRQn EXTI9_5_IRQn
-#define SERVO_Pin GPIO_PIN_9
-#define SERVO_GPIO_Port GPIOE
 #define CS1_GYRO_Pin GPIO_PIN_0
 #define CS1_GYRO_GPIO_Port GPIOB
+
+/* 步进 DIR 输出 */
+#define DIR0_Pin GPIO_PIN_1
+#define DIR0_GPIO_Port GPIOB
+#define DIR1_Pin GPIO_PIN_2
+#define DIR1_GPIO_Port GPIOB
+#define DIR2_Pin GPIO_PIN_12
+#define DIR2_GPIO_Port GPIOB
+#define DIR3_Pin GPIO_PIN_13
+#define DIR3_GPIO_Port GPIOB
+/* 步进 EN 输出 (D36A 高电平使能) */
+#define EN0_Pin GPIO_PIN_0
+#define EN0_GPIO_Port GPIOE
+#define EN1_Pin GPIO_PIN_1
+#define EN1_GPIO_Port GPIOE
+#define EN2_Pin GPIO_PIN_2
+#define EN2_GPIO_Port GPIOE
+#define EN3_Pin GPIO_PIN_3
+#define EN3_GPIO_Port GPIOE
+/* 编码器 Z 相 EXTI */
+#define Z0_Pin GPIO_PIN_14
+#define Z0_GPIO_Port GPIOB
+#define Z1_Pin GPIO_PIN_15
+#define Z1_GPIO_Port GPIOB
+#define Z2_Pin GPIO_PIN_9
+#define Z2_GPIO_Port GPIOD
+#define Z3_Pin GPIO_PIN_11
+#define Z3_GPIO_Port GPIOD
+#define Z0_EXTI_IRQn EXTI15_10_IRQn
+#define Z1_EXTI_IRQn EXTI15_10_IRQn
+#define Z2_EXTI_IRQn EXTI9_5_IRQn
+#define Z3_EXTI_IRQn EXTI15_10_IRQn
 
 /* USER CODE BEGIN Private defines */
 

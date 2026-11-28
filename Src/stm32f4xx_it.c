@@ -211,7 +211,7 @@ void EXTI3_IRQHandler(void)
   /* USER CODE BEGIN EXTI3_IRQn 0 */
 
   /* USER CODE END EXTI3_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(INT_MAG_Pin);
+  /* EXTI3 未使用 */
   /* USER CODE BEGIN EXTI3_IRQn 1 */
 
   /* USER CODE END EXTI3_IRQn 1 */
@@ -225,7 +225,7 @@ void EXTI4_IRQHandler(void)
   /* USER CODE BEGIN EXTI4_IRQn 0 */
 
   /* USER CODE END EXTI4_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(INT_ACC_Pin);
+  /* EXTI4 未使用 */
   /* USER CODE BEGIN EXTI4_IRQn 1 */
 
   /* USER CODE END EXTI4_IRQn 1 */
@@ -295,7 +295,7 @@ void EXTI9_5_IRQHandler(void)
   /* USER CODE BEGIN EXTI9_5_IRQn 0 */
 
   /* USER CODE END EXTI9_5_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(INT_GYRO_Pin);
+  HAL_GPIO_EXTI_IRQHandler(Z2_Pin);  /* 编码器 Z2 (PD9) */
   /* USER CODE BEGIN EXTI9_5_IRQn 1 */
 
   /* USER CODE END EXTI9_5_IRQn 1 */
@@ -624,6 +624,14 @@ void DMA1_Stream4_IRQHandler(void)
 void DMA1_Stream6_IRQHandler(void)
 {
   HAL_DMA_IRQHandler(&hdma_usart2_tx);
+}
+
+/* 编码器 Z 相: Z0=PB14, Z1=PB15, Z3=PD11 (EXTI15_10) */
+void EXTI15_10_IRQHandler(void)
+{
+  HAL_GPIO_EXTI_IRQHandler(Z0_Pin);
+  HAL_GPIO_EXTI_IRQHandler(Z1_Pin);
+  HAL_GPIO_EXTI_IRQHandler(Z3_Pin);
 }
 
 /* USER CODE END 1 */
