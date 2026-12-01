@@ -47,23 +47,23 @@ typedef struct
 } EncoderInstance;
 
 /** @brief 注册一路编码器, 启动 QEI 计数 */
-EncoderInstance *EncoderRegister(Encoder_Init_Config_s *cfg);
+EncoderInstance *EncoderRegister(Encoder_Init_Config_s *init_config);
 
 /** @brief 读取多圈累计计数(内部完成 16 位差分累加, 可随时调用) */
-int32_t EncoderGetCount(EncoderInstance *e);
+int32_t EncoderGetCount(EncoderInstance *_instance);
 
 /** @brief 累计角度(度), 基于 counts_per_rev */
-float EncoderGetAngle(EncoderInstance *e);
+float EncoderGetAngle(EncoderInstance *_instance);
 
 /** @brief 清零累计计数与 Z 记录 */
-void EncoderSetZero(EncoderInstance *e);
+void EncoderSetZero(EncoderInstance *_instance);
 
 /** @brief Z 相圈数 / 最近 Z 时计数 */
-int32_t EncoderGetZCount(EncoderInstance *e);
-int32_t EncoderGetCountAtLastZ(EncoderInstance *e);
+int32_t EncoderGetZCount(EncoderInstance *_instance);
+int32_t EncoderGetCountAtLastZ(EncoderInstance *_instance);
 
 /** @brief 角速度(度/秒), dt_s 为两次调用间隔(秒) */
-float EncoderGetSpeedDps(EncoderInstance *e, float dt_s);
+float EncoderGetSpeedDps(EncoderInstance *_instance, float dt_s);
 
 #ifdef __cplusplus
 }

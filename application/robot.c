@@ -93,7 +93,7 @@ static void PortSelfTestTask(void const *argument)
     {
         HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_2);
         LOGINFO("[PORT_SELFTEST] alive cnt=%lu tick=%lu", (unsigned long)cnt++,
-                (unsigned long)HAL_GetTick());
+                (unsigned long)osKernelSysTick());
         osDelay(500);
     }
 }

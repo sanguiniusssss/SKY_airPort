@@ -57,6 +57,13 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pin = EN0_Pin | EN1_Pin | EN2_Pin | EN3_Pin;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
+  /* ---- 停机位开关 8 路输入 (PE4/5/7/8/10/12/13/14, 上拉, 开关接地=低有效) ---- */
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Pin = SW0_Pin | SW1_Pin | SW2_Pin | SW3_Pin |
+                        SW4_Pin | SW5_Pin | SW6_Pin | SW7_Pin;
+  HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+
   /* ---- 编码器 Z 相 EXTI (下降沿, 上拉): PB14,PB15 / PD9,PD11 ---- */
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_PULLUP;

@@ -109,6 +109,7 @@ Middlewares/Third_Party/SEGGER/RTT/SEGGER_RTT_printf.c \
 Middlewares/Third_Party/SEGGER/RTT/SEGGER_RTT.c \
 bsp/dwt/bsp_dwt.c \
 bsp/pwm/bsp_pwm.c \
+bsp/encoder/bsp_encoder.c \
 bsp/gpio/bsp_gpio.c \
 bsp/spi/bsp_spi.c \
 bsp/iic/bsp_iic.c \
@@ -140,6 +141,7 @@ modules/motor/LKmotor/LK9025.c \
 modules/motor/DMmotor/dmmotor.c \
 modules/motor/STEPmotor/step_motor.c \
 modules/encoder/encoder.c \
+modules/pad_switch/pad_switch.c \
 modules/motor/servo_motor/servo_motor.c \
 modules/motor/motor_task.c \
 modules/oled/oled.c \
@@ -254,6 +256,7 @@ C_INCLUDES =  \
 -Ibsp/log \
 -Ibsp/flash \
 -Ibsp/pwm \
+-Ibsp/encoder \
 -Ibsp \
 -Imodules/algorithm \
 -Imodules/bluetooth \
@@ -266,6 +269,7 @@ C_INCLUDES =  \
 -Imodules/motor/HTmotor \
 -Imodules/motor/STEPmotor \
 -Imodules/encoder \
+-Imodules/pad_switch \
 -Imodules/motor/servo_motor \
 -Imodules/motor/DMmotor \
 -Imodules/airport_dispatch\

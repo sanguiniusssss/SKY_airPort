@@ -1,116 +1,111 @@
 /**
  * @file step_motor.c
- * @brief D36A 步进电机驱动实现 (STEP=定时器PWM, DIR/EN=GPIO)
- * @note  移植自 WHEELTEC MSPM0/STM32F407 D36A 例程, 适配本框架 module 层.
+ * @brief D36A 步进电机**驱动**模块实现 (STEP=bsp_pwm, DIR/EN=bsp_gpio; 无 HAL, 无闭环)
  */
 #include "step_motor.h"
 #include "bsp_dwt.h"
 #include <stdlib.h>
 #include <string.h>
 
-static StepMotorInstance *s_inst[STEPMOTOR_CNT] = {0};
-static uint8_t s_idx;
+static StepMotorInstance *step_motor_instance[STEPMOTOR_CNT] = {0};
+static uint8_t step_motor_idx;
 
-/* D36A: EN 高电平使能/锁轴 */
-static void set_enable(StepMotorInstance *m, uint8_t on)
+static void set_enable(StepMotorInstance *_instance, uint8_t enable)
 {
-    HAL_GPIO_WritePin(m->cfg.en_port, m->cfg.en_pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    if (enable) GPIOSet(_instance->en_gpio);
+    else        GPIOReset(_instance->en_gpio);
 }
 
-static GPIO_PinState dir_level(const StepMotorInstance *m, int8_t dir)
+static void set_direction(StepMotorInstance *_instance, int8_t direction)
 {
-    GPIO_PinState fwd = (m->cfg.dir_forward_level ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    if (dir >= 0) return fwd;
-    return (fwd == GPIO_PIN_SET) ? GPIO_PIN_RESET : GPIO_PIN_SET;
+    GPIO_PinState dir_level = (direction >= 0)
+                                  ? (_instance->cfg.dir_forward_level)
+                                  : (_instance->cfg.dir_forward_level ? GPIO_PIN_RESET : GPIO_PIN_SET);
+    if (dir_level == GPIO_PIN_SET) GPIOSet(_instance->dir_gpio);
+    else                          GPIOReset(_instance->dir_gpio);
+    _instance->dir = (direction >= 0) ? 1 : -1;
 }
 
-static void set_dir(StepMotorInstance *m, int8_t dir)
+/* 一个 PWM 周期 = 一个微步: 频率 = rpm/60*steps_per_rev, 50% 占空 */
+static void apply_rpm(StepMotorInstance *_instance, float rpm)
 {
-    HAL_GPIO_WritePin(m->cfg.dir_port, m->cfg.dir_pin, dir_level(m, dir));
-    m->dir = (dir >= 0) ? 1 : -1;
+    float step_freq_hz = rpm / 60.0f * (float)_instance->steps_per_rev;
+    if (step_freq_hz < 0.5f) step_freq_hz = 0.5f;
+    PWMSetPeriod(_instance->pwm, 1.0f / step_freq_hz);  /* 周期(秒) */
+    PWMSetDutyRatio(_instance->pwm, 0.5f);
 }
 
-/* 把定时器计数频率统一到 1MHz, 再 ARR = 1e6 / 步进频率 - 1, CCR = 50%(一个 PWM 周期=一个微步) */
-static void apply_speed(StepMotorInstance *m, float rpm)
+StepMotorInstance *StepMotorRegister(StepMotor_Init_Config_s *init_config)
 {
-    uint32_t psc = m->cfg.timer_clk_hz / 1000000U;
-    if (psc) psc -= 1U;
-    float sps = rpm / 60.0f * (float)m->steps_per_rev;
-    if (sps < 1.0f) sps = 1.0f;
-    float arrf = 1000000.0f / sps - 1.0f;
-    if (arrf < 1.0f) arrf = 1.0f;
-    if (arrf > 65535.0f) arrf = 65535.0f;
-    uint32_t arr = (uint32_t)(arrf + 0.5f);
-    __HAL_TIM_SET_PRESCALER(m->cfg.htim, psc);
-    __HAL_TIM_SET_AUTORELOAD(m->cfg.htim, arr);
-    __HAL_TIM_SET_COMPARE(m->cfg.htim, m->cfg.step_channel, arr / 2U);
-}
-
-StepMotorInstance *StepMotorRegister(StepMotor_Init_Config_s *cfg)
-{
-    if (cfg == NULL || s_idx >= STEPMOTOR_CNT)
+    if (init_config == NULL || step_motor_idx >= STEPMOTOR_CNT)
         while (1)
             ; /* 非法配置或超过实例上限 */
 
-    StepMotorInstance *m = (StepMotorInstance *)malloc(sizeof(StepMotorInstance));
-    memset(m, 0, sizeof(StepMotorInstance));
-    m->cfg = *cfg;
-    if (m->cfg.microstep == 0) m->cfg.microstep = D36A_DEFAULT_MICROSTEP;
-    m->steps_per_rev = (uint16_t)(200U * m->cfg.microstep);
+    StepMotorInstance *_instance = (StepMotorInstance *)malloc(sizeof(StepMotorInstance));
+    memset(_instance, 0, sizeof(StepMotorInstance));
+    _instance->cfg = *init_config;
+    if (_instance->cfg.microstep == 0) _instance->cfg.microstep = D36A_DEFAULT_MICROSTEP;
+    _instance->steps_per_rev = (uint16_t)(200U * _instance->cfg.microstep);
 
-    /* DIR/EN 配为推挽输出 (端口时钟由 CubeMX 的 MX_GPIO_Init 负责使能) */
-    GPIO_InitTypeDef g = {0};
-    g.Mode  = GPIO_MODE_OUTPUT_PP;
-    g.Pull  = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_HIGH;
-    g.Pin = m->cfg.dir_pin; HAL_GPIO_Init(m->cfg.dir_port, &g);
-    g.Pin = m->cfg.en_pin;  HAL_GPIO_Init(m->cfg.en_port,  &g);
+    /* STEP: 注册 PWM 后立即停到低电平(空闲不发脉冲) */
+    PWM_Init_Config_s pwm_init_config = {
+        .htim = _instance->cfg.htim, .channel = _instance->cfg.step_channel,
+        .period = 1.0f, .dutyratio = 0.5f, .callback = NULL, .id = NULL};
+    _instance->pwm = PWMRegister(&pwm_init_config);
+    PWMSetDutyRatio(_instance->pwm, 0.0f);
+    PWMStop(_instance->pwm);
 
-    set_dir(m, +1);
-    set_enable(m, 1); /* 默认使能锁轴 */
+    /* DIR / EN: 注册 GPIO 实例(DIR/EN 作为输出已在 gpio.c 配置) */
+    GPIO_Init_Config_s dir_gpio_config = {
+        .GPIOx = _instance->cfg.dir_port, .GPIO_Pin = _instance->cfg.dir_pin,
+        .exti_mode = GPIO_EXTI_MODE_NONE, .gpio_model_callback = NULL, .id = NULL};
+    _instance->dir_gpio = GPIORegister(&dir_gpio_config);
+    GPIO_Init_Config_s en_gpio_config = {
+        .GPIOx = _instance->cfg.en_port, .GPIO_Pin = _instance->cfg.en_pin,
+        .exti_mode = GPIO_EXTI_MODE_NONE, .gpio_model_callback = NULL, .id = NULL};
+    _instance->en_gpio = GPIORegister(&en_gpio_config);
 
-    /* STEP 空闲低电平: 停止 PWM, CCR 置 0 */
-    __HAL_TIM_SET_COMPARE(m->cfg.htim, m->cfg.step_channel, 0);
-    HAL_TIM_PWM_Stop(m->cfg.htim, m->cfg.step_channel);
-    m->running = 0;
-    m->target_rpm = 0.0f;
+    set_direction(_instance, +1);
+    set_enable(_instance, 1); /* 默认使能锁轴 */
+    _instance->running = 0;
+    _instance->target_rpm = 0.0f;
 
-    s_inst[s_idx++] = m;
-    return m;
+    step_motor_instance[step_motor_idx++] = _instance;
+    return _instance;
 }
 
-void StepMotorSetSpeed(StepMotorInstance *m, float rpm, int8_t dir)
+void StepMotorSetSpeed(StepMotorInstance *_instance, float rpm, int8_t direction)
 {
-    if (m == NULL || rpm <= 0.0f) return;
-    if (m->cfg.max_rpm > 0.0f && rpm > m->cfg.max_rpm) rpm = m->cfg.max_rpm;
-    int8_t nd = (dir >= 0) ? 1 : -1;
-    m->target_rpm = rpm;
+    if (_instance == NULL || rpm <= 0.0f) return;
+    if (_instance->cfg.max_rpm > 0.0f && rpm > _instance->cfg.max_rpm) rpm = _instance->cfg.max_rpm;
+    int8_t target_dir = (direction >= 0) ? 1 : -1;
+    _instance->target_rpm = rpm;
 
-    if (m->running && nd == m->dir)
-    { /* 同方向: 平滑改转速, 不中断 STEP */
-        apply_speed(m, rpm);
+    if (_instance->running && target_dir == _instance->dir)
+    { /* 同方向: 平滑改转速 */
+        apply_rpm(_instance, rpm);
         return;
     }
 
-    /* 换向或起步: 先停 STEP, 切 DIR, 延时 1ms(满足 D36A), 再启动 */
-    HAL_TIM_PWM_Stop(m->cfg.htim, m->cfg.step_channel);
-    __HAL_TIM_SET_COMPARE(m->cfg.htim, m->cfg.step_channel, 0);
-    set_dir(m, nd);
+    /* 换向/起步: 停 STEP 拉低, 切 DIR, 延时 1ms(满足 D36A), 再启动 */
+    PWMSetDutyRatio(_instance->pwm, 0.0f);
+    PWMStop(_instance->pwm);
+    set_direction(_instance, target_dir);
     DWT_Delay(0.001f);
-    apply_speed(m, rpm);
-    HAL_TIM_PWM_Start(m->cfg.htim, m->cfg.step_channel);
-    m->running = 1;
+    apply_rpm(_instance, rpm);
+    PWMStart(_instance->pwm);
+    _instance->running = 1;
 }
 
-void StepMotorStop(StepMotorInstance *m)
+void StepMotorStop(StepMotorInstance *_instance)
 {
-    if (m == NULL) return;
-    HAL_TIM_PWM_Stop(m->cfg.htim, m->cfg.step_channel);
-    __HAL_TIM_SET_COMPARE(m->cfg.htim, m->cfg.step_channel, 0);
-    m->running = 0;
-    m->target_rpm = 0.0f;
+    if (_instance == NULL) return;
+    PWMSetDutyRatio(_instance->pwm, 0.0f);
+    PWMStop(_instance->pwm);
+    _instance->running = 0;
+    _instance->target_rpm = 0.0f;
 }
 
-void StepMotorEnable(StepMotorInstance *m)  { if (m) set_enable(m, 1); }
-void StepMotorDisable(StepMotorInstance *m) { if (m) set_enable(m, 0); }
-uint8_t StepMotorIsRunning(StepMotorInstance *m) { return m ? m->running : 0; }
+void StepMotorEnable(StepMotorInstance *_instance)  { if (_instance) set_enable(_instance, 1); }
+void StepMotorDisable(StepMotorInstance *_instance) { if (_instance) set_enable(_instance, 0); }
+uint8_t StepMotorIsRunning(StepMotorInstance *_instance) { return _instance ? _instance->running : 0; }

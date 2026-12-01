@@ -94,6 +94,23 @@ void Error_Handler(void);
 #define Z1_EXTI_IRQn EXTI15_10_IRQn
 #define Z2_EXTI_IRQn EXTI9_5_IRQn
 #define Z3_EXTI_IRQn EXTI15_10_IRQn
+/* 停机位开关 8 路输入(降落/到位, 每 pad 2 路; 上拉, 开关接地=低有效) */
+#define SW0_Pin GPIO_PIN_4
+#define SW0_GPIO_Port GPIOE
+#define SW1_Pin GPIO_PIN_5
+#define SW1_GPIO_Port GPIOE
+#define SW2_Pin GPIO_PIN_7
+#define SW2_GPIO_Port GPIOE
+#define SW3_Pin GPIO_PIN_8
+#define SW3_GPIO_Port GPIOE
+#define SW4_Pin GPIO_PIN_10
+#define SW4_GPIO_Port GPIOE
+#define SW5_Pin GPIO_PIN_12
+#define SW5_GPIO_Port GPIOE
+#define SW6_Pin GPIO_PIN_13
+#define SW6_GPIO_Port GPIOE
+#define SW7_Pin GPIO_PIN_14
+#define SW7_GPIO_Port GPIOE
 
 /* USER CODE BEGIN Private defines */
 

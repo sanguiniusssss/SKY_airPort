@@ -1,23 +1,14 @@
 /**
  * @file step_motor.h
- * @brief D36A + MS42CG(GMR编码器) 步进电机驱动模块
+ * @brief D36A + MS42CG(GMR编码器) 步进电机**驱动**模块(纯执行器, 无闭环)
  *
- * 参考: WHEELTEC MSPM0G3507 / STM32F407 D36A 例程.
+ * 分层: 不直接调用 HAL —— STEP 走 bsp_pwm, DIR/EN 走 bsp_gpio.
+ *       闭环(PID/位置)在 app 层(airport_motor)完成, 本模块只负责发 STEP/设方向/使能.
  *
- * 每路控制信号:
- *   STEP : 定时器 PWM/OC 输出, 每个脉冲走一个微步
- *   DIR  : GPIO, 方向电平 (仅在 STEP 停止时改变)
- *   EN   : GPIO, 高电平使能/锁轴 (D36A)
- *
- * 微步由 D36A 拨码决定, 默认 16 微步 => 200 * 16 = 3200 STEP/圈.
- *
- * 使用前提:
- *   - 每路 STEP 对应一个定时器通道, 需先在 CubeMX 中把该 TIM 配为 PWM Generation,
- *     并保证 DIR/EN 引脚所在端口时钟已使能; 本模块运行期改 PSC/ARR/CCR 调速,
- *     TIM 的 HAL_TIM_PWM_Init 由 CubeMX 生成的 MX_TIMx_Init 完成.
- *   - 本驱动只做开环速度/方向控制; 位置闭环与编码器(ABZ/PWM)读取属于 encoder 模块.
- *
- * 代码风格遵循本框架 module 层: 实例化 + 配置结构体 + 注册.
+ *    STEP : bsp_pwm 方波, 一个 PWM 周期 = 一个微步
+ *    DIR  : bsp_gpio 输出, 方向(仅 STEP 停止时改变)
+ *    EN   : bsp_gpio 输出, 高电平使能/锁轴 (D36A)
+ *    微步: D36A 拨码决定, 默认 16 微步 => 200*16 = 3200 STEP/圈
  */
 #ifndef STEP_MOTOR_H
 #define STEP_MOTOR_H
@@ -26,7 +17,8 @@
 extern "C" {
 #endif
 
-#include "main.h"
+#include "bsp_pwm.h"    /* PWMInstance */
+#include "bsp_gpio.h"   /* GPIOInstance, GPIO_EXTI_MODE_e */
 
 #define STEPMOTOR_CNT          8      // 最多步进电机实例数
 #define D36A_DEFAULT_MICROSTEP 16     // D36A 默认细分(与拨码一致)
@@ -36,7 +28,6 @@ typedef struct
 {
     TIM_HandleTypeDef *htim;        // STEP 生成定时器句柄(已由 CubeMX 配为 PWM)
     uint32_t step_channel;          // STEP 使用的 TIM 通道, 如 TIM_CHANNEL_1
-    uint32_t timer_clk_hz;          // 该定时器计数时钟(Hz): F407 APB2 timer=168M, APB1 timer=84M
 
     GPIO_TypeDef *dir_port;         // 方向引脚
     uint16_t      dir_pin;
@@ -51,27 +42,31 @@ typedef struct
 typedef struct
 {
     StepMotor_Init_Config_s cfg;
-    uint16_t steps_per_rev;         // 200 * microstep
+    uint16_t       steps_per_rev;   // 200 * microstep
+    PWMInstance   *pwm;             // STEP PWM 实例(bsp_pwm)
+    GPIOInstance  *dir_gpio;        // DIR(bsp_gpio)
+    GPIOInstance  *en_gpio;         // EN(bsp_gpio)
+
     volatile uint8_t running;       // 1: 正在输出 STEP
-    int8_t  dir;                    // +1 正 / -1 反
-    float   target_rpm;             // 最近设定转速(绝对值)
+    int8_t         dir;             // +1 正 / -1 反
+    float          target_rpm;      // 最近设定转速(绝对值)
 } StepMotorInstance;
 
 /** @brief 注册一路步进电机, 默认使能(EN有效)且 STEP 停止(低电平) */
-StepMotorInstance *StepMotorRegister(StepMotor_Init_Config_s *cfg);
+StepMotorInstance *StepMotorRegister(StepMotor_Init_Config_s *init_config);
 
 /** @brief 设定转速与方向(开环连续转动). rpm<=0 不动作 */
-void StepMotorSetSpeed(StepMotorInstance *m, float rpm, int8_t dir);
+void StepMotorSetSpeed(StepMotorInstance *_instance, float rpm, int8_t direction);
 
 /** @brief 停止输出 STEP (仍保持使能/锁轴; 断电请用 StepMotorDisable) */
-void StepMotorStop(StepMotorInstance *m);
+void StepMotorStop(StepMotorInstance *_instance);
 
 /** @brief 使能 / 断开 D36A */
-void StepMotorEnable(StepMotorInstance *m);
-void StepMotorDisable(StepMotorInstance *m);
+void StepMotorEnable(StepMotorInstance *_instance);
+void StepMotorDisable(StepMotorInstance *_instance);
 
 /** @brief 是否正在输出 STEP */
-uint8_t StepMotorIsRunning(StepMotorInstance *m);
+uint8_t StepMotorIsRunning(StepMotorInstance *_instance);
 
 #ifdef __cplusplus
 }
