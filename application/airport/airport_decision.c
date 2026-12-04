@@ -1,285 +1,129 @@
 /**
  * @file airport_decision.c
- * @brief 机场应用(单文件, 仿 chassis.c 组织): Init + 单一 AirportDecisionTask 总入口.
- *        内部包含: 4 台带编码器步进电机的位置环(复用框架 PID)、8 路停机位开关、
- *        飞机实例与派单调度(移植 tools/airport.py 的 plan_missions 主干).
+ * @brief 机场**电机控制**应用(只做电机, 仿 chassis.c): 4 台带编码器步进电机的角度闭环.
+ *        电机执行/反馈=PID(StepMotorInit 内部), 此处只: 取命令 -> SetRef, 发反馈.
  */
 #include "airport_decision.h"
 #include "main.h"
 #include "tim.h"
 #include "step_motor.h"
-#include "encoder.h"
-#include "controller.h"   /* 框架 PID */
-#include "pad_switch.h"
+#include "bsp_encoder.h"
+#include "message_center.h"
 #include "cmsis_os.h"
 #include <math.h>
 
-/* ============================ 参数 ============================ */
-/* 电机 */
-#define AIRPORT_MOTOR_CNT      4
-#define AIRPORT_ENCODER_CPR    4096        /* 编码器每圈计数(1024线×4) */
-#define AIRPORT_MAX_RPM        120.0f      /* 速度/输出限幅 */
-#define AIRPORT_MIN_RPM        2.0f        /* 低速防失步 */
-#define AIRPORT_POS_TOL_DEG    0.5f        /* 到位容差(度) */
-#define AIRPORT_PUSHOUT_DEG    30.0f       /* 停机机构推出到起飞位的角度(占位, 待标定) */
-/* 派单 */
-#define AIRPORT_DRONE_CNT      4
-#define AIRPORT_READY_BATTERY_PCT 90       /* 可派电量下限 % */
-#define AIRPORT_FULL_BATTERY_PCT  95       /* 打 2 次所需满电 % */
-#define AIRPORT_RESERVE_DRONES    1        /* 至少留 1 架守家 */
+#define AIRPORT_ENCODER_CPR 4096      // 编码器每圈计数(1024线×4)
+#define AIRPORT_MAX_RPM     120.0f    // 电机速度/输出限幅
+#define AIRPORT_POS_TOL_DEG 0.5f      // 到位容差(度)
 
-/* ============================ 实例 ============================ */
-/* 电机实例: 执行器 + 反馈 + 位置环 PID */
-typedef struct
+/* 机场电机应用包含的模块与信息存储 */
+static StepMotorInstance *airport_step[AIRPORT_MOTOR_CNT];   // 4 台步进电机
+static float              airport_target_degree[AIRPORT_MOTOR_CNT];
+
+/* 与调度 app 交互 */
+static Publisher_t          *airport_motor_pub;
+static Subscriber_t         *airport_motor_sub;
+static Airport_Motor_Cmd_s   airport_motor_cmd;   // 订阅到的命令
+static Airport_Motor_Feed_s  airport_motor_feed;  // 发布的反馈
+
+/* 初始化 4 台步进电机(复用一份配置, 逐台改引脚; 无循环) */
+static void AirportMotorInit()
 {
-    StepMotorInstance *step;
-    EncoderInstance   *encoder;
-    PIDInstance        position_pid;
-    float              target_degree;
-    uint8_t            moving;
-    uint8_t            at_target;
-} AirportMotor_t;
-
-static AirportMotor_t        airport_motor[AIRPORT_MOTOR_CNT];
-static AirportDrone_t        airport_drone[AIRPORT_DRONE_CNT];
-static PadSwitchInstance    *airport_pad_switch[PAD_SWITCH_CNT];
-
-static struct
-{
-    int8_t   target_pos;   /* -1: 无目标 */
-    uint16_t target_h;
-    uint8_t  next_sector;
-    uint8_t  next_layer;
-    uint8_t  next_slot;
-    uint32_t wave;
-} plan = {.target_pos = -1};
-
-/* ============================ 电机(PID 位置环) ============================ */
-static void AirportMotorInit(void)
-{
-    StepMotor_Init_Config_s step_config[AIRPORT_MOTOR_CNT] =
+    StepMotor_Init_Config_s step_config =
     {
-        {.htim = &htim8, .step_channel = TIM_CHANNEL_1, .dir_port = DIR0_GPIO_Port, .dir_pin = DIR0_Pin,
-         .en_port = EN0_GPIO_Port, .en_pin = EN0_Pin, .dir_forward_level = GPIO_PIN_RESET, .microstep = D36A_DEFAULT_MICROSTEP, .max_rpm = AIRPORT_MAX_RPM},
-        {.htim = &htim9, .step_channel = TIM_CHANNEL_1, .dir_port = DIR1_GPIO_Port, .dir_pin = DIR1_Pin,
-         .en_port = EN1_GPIO_Port, .en_pin = EN1_Pin, .dir_forward_level = GPIO_PIN_RESET, .microstep = D36A_DEFAULT_MICROSTEP, .max_rpm = AIRPORT_MAX_RPM},
-        {.htim = &htim10, .step_channel = TIM_CHANNEL_1, .dir_port = DIR2_GPIO_Port, .dir_pin = DIR2_Pin,
-         .en_port = EN2_GPIO_Port, .en_pin = EN2_Pin, .dir_forward_level = GPIO_PIN_RESET, .microstep = D36A_DEFAULT_MICROSTEP, .max_rpm = AIRPORT_MAX_RPM},
-        {.htim = &htim11, .step_channel = TIM_CHANNEL_1, .dir_port = DIR3_GPIO_Port, .dir_pin = DIR3_Pin,
-         .en_port = EN3_GPIO_Port, .en_pin = EN3_Pin, .dir_forward_level = GPIO_PIN_RESET, .microstep = D36A_DEFAULT_MICROSTEP, .max_rpm = AIRPORT_MAX_RPM},
-    };
-    Encoder_Init_Config_s encoder_config[AIRPORT_MOTOR_CNT] =
-    {
-        {.htim = &htim1, .counts_per_rev = AIRPORT_ENCODER_CPR, .sign = 1, .z_port = Z0_GPIO_Port, .z_pin = Z0_Pin, .z_exti_mode = GPIO_EXTI_MODE_FALLING},
-        {.htim = &htim2, .counts_per_rev = AIRPORT_ENCODER_CPR, .sign = 1, .z_port = Z1_GPIO_Port, .z_pin = Z1_Pin, .z_exti_mode = GPIO_EXTI_MODE_FALLING},
-        {.htim = &htim3, .counts_per_rev = AIRPORT_ENCODER_CPR, .sign = 1, .z_port = Z2_GPIO_Port, .z_pin = Z2_Pin, .z_exti_mode = GPIO_EXTI_MODE_FALLING},
-        {.htim = &htim4, .counts_per_rev = AIRPORT_ENCODER_CPR, .sign = 1, .z_port = Z3_GPIO_Port, .z_pin = Z3_Pin, .z_exti_mode = GPIO_EXTI_MODE_FALLING},
-    };
-    PID_Init_Config_s pid_config =
-    {
-        .Kp = 2.0f, .Ki = 0.0f, .Kd = 0.0f,
-        .MaxOut = AIRPORT_MAX_RPM, .DeadBand = 0.0f,
-        .Improve = PID_Integral_Limit, .IntegralLimit = AIRPORT_MAX_RPM,
-        .CoefA = 0.0f, .CoefB = 0.0f, .Output_LPF_RC = 0.0f, .Derivative_LPF_RC = 0.0f,
-        .Kf = 0.0f, .Ref_FF = NULL,
+        .step_channel = TIM_CHANNEL_1,
+        .dir_forward_level = GPIO_PIN_RESET, .microstep = D36A_DEFAULT_MICROSTEP, .max_rpm = AIRPORT_MAX_RPM,
+        .encoder_config = {
+            .counts_per_rev = AIRPORT_ENCODER_CPR, .sign = 1, .z_exti_mode = GPIO_EXTI_MODE_FALLING},
+        .controller_param_init_config = {
+            .angle_PID = {
+                .Kp = 2.0f, .Ki = 0.0f, .Kd = 0.0f,
+                .MaxOut = AIRPORT_MAX_RPM, .DeadBand = 0.0f,
+                .Improve = PID_Integral_Limit, .IntegralLimit = AIRPORT_MAX_RPM,
+            },
+        },
+        .controller_setting_init_config = {
+            .outer_loop_type = ANGLE_LOOP, .close_loop_type = ANGLE_LOOP,
+            .motor_reverse_flag = MOTOR_DIRECTION_NORMAL, .feedback_reverse_flag = FEEDBACK_DIRECTION_NORMAL,
+            .angle_feedback_source = MOTOR_FEED, .speed_feedback_source = MOTOR_FEED,
+            .feedforward_flag = FEEDFORWARD_NONE,
+        },
     };
 
-    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
-    {
-        airport_motor[i].encoder = EncoderRegister(&encoder_config[i]);
-        airport_motor[i].step    = StepMotorRegister(&step_config[i]);
-        PIDInit(&airport_motor[i].position_pid, &pid_config);
-        airport_motor[i].target_degree = 0.0f;
-        airport_motor[i].moving        = 0;
-        airport_motor[i].at_target     = 0;
-    }
+    // 电机0: TIM8 / DIR0 / EN0 / 编码器TIM1 / Z0
+    step_config.htim = &htim8;
+    step_config.dir_port = DIR0_GPIO_Port; step_config.dir_pin = DIR0_Pin;
+    step_config.en_port  = EN0_GPIO_Port;  step_config.en_pin  = EN0_Pin;
+    step_config.encoder_config.htim = &htim1;
+    step_config.encoder_config.z_port = Z0_GPIO_Port; step_config.encoder_config.z_pin = Z0_Pin;
+    airport_step[0] = StepMotorInit(&step_config);
+
+    // 电机1: TIM9 / DIR1 / EN1 / 编码器TIM2 / Z1
+    step_config.htim = &htim9;
+    step_config.dir_port = DIR1_GPIO_Port; step_config.dir_pin = DIR1_Pin;
+    step_config.en_port  = EN1_GPIO_Port;  step_config.en_pin  = EN1_Pin;
+    step_config.encoder_config.htim = &htim2;
+    step_config.encoder_config.z_port = Z1_GPIO_Port; step_config.encoder_config.z_pin = Z1_Pin;
+    airport_step[1] = StepMotorInit(&step_config);
+
+    // 电机2: TIM10 / DIR2 / EN2 / 编码器TIM3 / Z2
+    step_config.htim = &htim10;
+    step_config.dir_port = DIR2_GPIO_Port; step_config.dir_pin = DIR2_Pin;
+    step_config.en_port  = EN2_GPIO_Port;  step_config.en_pin  = EN2_Pin;
+    step_config.encoder_config.htim = &htim3;
+    step_config.encoder_config.z_port = Z2_GPIO_Port; step_config.encoder_config.z_pin = Z2_Pin;
+    airport_step[2] = StepMotorInit(&step_config);
+
+    // 电机3: TIM11 / DIR3 / EN3 / 编码器TIM4 / Z3
+    step_config.htim = &htim11;
+    step_config.dir_port = DIR3_GPIO_Port; step_config.dir_pin = DIR3_Pin;
+    step_config.en_port  = EN3_GPIO_Port;  step_config.en_pin  = EN3_Pin;
+    step_config.encoder_config.htim = &htim4;
+    step_config.encoder_config.z_port = Z3_GPIO_Port; step_config.encoder_config.z_pin = Z3_Pin;
+    airport_step[3] = StepMotorInit(&step_config);
+
+    airport_target_degree[0] = airport_target_degree[1] = airport_target_degree[2] = airport_target_degree[3] = 0.0f;
 }
 
-static void AirportMotorMoveTo(uint8_t index, float target_degree)
+void AirportDecisionInit()
 {
-    if (index >= AIRPORT_MOTOR_CNT) return;
-    airport_motor[index].target_degree = target_degree;
-    airport_motor[index].at_target     = 0;
-    airport_motor[index].moving        = 1;
-}
-
-static void AirportMotorStop(uint8_t index)
-{
-    if (index >= AIRPORT_MOTOR_CNT) return;
-    StepMotorStop(airport_motor[index].step);
-    airport_motor[index].moving    = 0;
-    airport_motor[index].at_target = 0;
-}
-
-/* 位置环: PID(位置) -> 步进速度; 到容差停并置到位 */
-static void AirportMotorUpdate(void)
-{
-    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
-    {
-        AirportMotor_t *motor = &airport_motor[i];
-        if (!motor->moving) continue;
-
-        float measure_degree = EncoderGetAngle(motor->encoder);
-        if (fabsf(motor->target_degree - measure_degree) <= AIRPORT_POS_TOL_DEG)
-        {
-            StepMotorStop(motor->step);
-            motor->moving    = 0;
-            motor->at_target = 1;
-            continue;
-        }
-        float output_rpm = PIDCalculate(&motor->position_pid, measure_degree, motor->target_degree);
-        float rpm = fabsf(output_rpm);
-        if (rpm < AIRPORT_MIN_RPM) rpm = AIRPORT_MIN_RPM;
-        if (rpm > AIRPORT_MAX_RPM) rpm = AIRPORT_MAX_RPM;
-        StepMotorSetSpeed(motor->step, rpm, (output_rpm >= 0.0f) ? +1 : -1);
-    }
-}
-
-/* ============================ 开关 / 飞机 ============================ */
-/* 8 路开关: [2*pad]=降落检测, [2*pad+1]=到位; 上拉, 开关接地=低有效(active_level=0) */
-static void AirportPadSwitchInit(void)
-{
-    PadSwitch_Init_Config_s switch_config[PAD_SWITCH_CNT] =
-    {
-        {SW0_GPIO_Port, SW0_Pin, 0, 3}, {SW1_GPIO_Port, SW1_Pin, 0, 3},
-        {SW2_GPIO_Port, SW2_Pin, 0, 3}, {SW3_GPIO_Port, SW3_Pin, 0, 3},
-        {SW4_GPIO_Port, SW4_Pin, 0, 3}, {SW5_GPIO_Port, SW5_Pin, 0, 3},
-        {SW6_GPIO_Port, SW6_Pin, 0, 3}, {SW7_GPIO_Port, SW7_Pin, 0, 3},
-    };
-    for (uint8_t i = 0; i < PAD_SWITCH_CNT; i++)
-        airport_pad_switch[i] = PadSwitchRegister(&switch_config[i]);
-}
-
-static void AirportDroneInit(void)
-{
-    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; i++)
-    {
-        airport_drone[i].drone_id    = i;
-        airport_drone[i].pad_id      = i;
-        airport_drone[i].state       = AIRPORT_DRONE_READY; /* 骨架: 先置 READY; 实机经通信进入 CHARGING */
-        airport_drone[i].battery_pct = 100;
-        airport_drone[i].mission_id  = 0;
-        airport_drone[i].sortie_id   = 0;
-    }
-}
-
-/* 用降落开关推进状态: 飞行中飞机落下 -> CHARGING(待充电) */
-static void AirportUpdateDroneStates(void)
-{
-    for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
-        if (PadSwitchIsActive(airport_pad_switch[2 * pad]) && airport_drone[pad].state == AIRPORT_DRONE_FLYING)
-            airport_drone[pad].state = AIRPORT_DRONE_CHARGING;
-}
-
-/* ============================ 派单调度 ============================ */
-static void AirportCancelUnlaunched(void)
-{
-    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; i++)
-        if (airport_drone[i].state == AIRPORT_DRONE_PUSHOUT) /* ARMED/PUSHOUT: 已派未飞, 可取消 */
-        {
-            airport_drone[i].state      = AIRPORT_DRONE_READY;
-            airport_drone[i].mission_id = 0;
-            AirportMotorStop(airport_drone[i].pad_id);
-        }
-}
-
-static void AirportAssignDrone(AirportDrone_t *drone, uint8_t target_pos, uint8_t attempts)
-{
-    static uint32_t mission_seq = 0;
-    mission_seq++;
-
-    drone->sortie_id++;
-    drone->mission_id = mission_seq;
-    drone->state      = AIRPORT_DRONE_PUSHOUT;
-
-    MissionAssign_t *mission = &drone->mission;
-    mission->mission_id          = mission_seq;
-    mission->sortie_id           = drone->sortie_id;
-    mission->drone_id            = drone->drone_id;
-    mission->target_pos          = target_pos;
-    mission->max_attempts        = attempts;
-    mission->approach_sector     = plan.next_sector++ % 4;
-    mission->altitude_layer      = plan.next_layer++ % 4;
-    mission->launch_slot         = plan.next_slot++;
-    mission->return_deadline_s   = 28;
-    mission->min_battery_pct     = 25;
-    mission->abort_mask          = 0x00FF;
-    mission->post_destroy_action = 0;
-    mission->landing_pad         = drone->pad_id;
-    mission->target_xyz_mm[0] = mission->target_xyz_mm[1] = mission->target_xyz_mm[2] = 0; /* TODO 前哨坐标(毫米) */
-
-    AirportMotorMoveTo(drone->pad_id, AIRPORT_PUSHOUT_DEG); /* 推出到起飞位 */
-    /* TODO: aircraft_comm 下发任务单; 起飞检测后置 FLYING */
-}
-
-static void AirportPlanMissions(void)
-{
-    const AirportAnalysis_t *analysis = AirportDispatchGetAnalysis();
-    const AirportRun_t      *run      = AirportDispatchGetRun();
-    const AirportConfig_t   *config   = AirportDispatchGetConfig();
-
-    if (analysis == NULL || !analysis->has_target || !analysis->can_attack_now)
-    {
-        AirportCancelUnlaunched();
-        plan.target_pos = -1;
-        plan.target_h   = 0;
-        return;
-    }
-
-    if ((int8_t)analysis->target_pos != plan.target_pos || analysis->hits_remaining != plan.target_h)
-        AirportCancelUnlaunched();
-    plan.target_pos = (int8_t)analysis->target_pos;
-    plan.target_h   = analysis->hits_remaining;
-
-    AirportDrone_t *usable[AIRPORT_DRONE_CNT];
-    uint8_t usable_num = 0;
-    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; i++)
-        if (airport_drone[i].state == AIRPORT_DRONE_READY && airport_drone[i].battery_pct >= AIRPORT_READY_BATTERY_PCT)
-            usable[usable_num++] = &airport_drone[i];
-    if (usable_num <= AIRPORT_RESERVE_DRONES) return;
-    uint8_t dispatchable = usable_num - AIRPORT_RESERVE_DRONES;
-
-    uint16_t h = analysis->hits_remaining;
-    uint8_t  count, attempts;
-    if (h <= 1) { count = 1; attempts = 2; }
-    else if (h == 2)
-    {
-        uint8_t ample = (run->stage_remain_time > (2 * config->sortie_max_s + config->return_margin_s)) ? 1 : 0;
-        count    = ample ? 1 : 2;
-        attempts = ample ? 2 : 1;
-    }
-    else
-    {
-        uint8_t need = (uint8_t)((h + 1) / 2);
-        count    = (need < dispatchable) ? need : dispatchable;
-        attempts = 2;
-    }
-    if (count > dispatchable) count = dispatchable;
-
-    for (uint8_t j = 0; j < count; j++)
-    {
-        uint8_t drone_attempts = (usable[j]->battery_pct >= AIRPORT_FULL_BATTERY_PCT) ? attempts : 1;
-        AirportAssignDrone(usable[j], (uint8_t)analysis->target_pos, drone_attempts);
-    }
-    if (count) plan.wave++;
-}
-
-/* ============================ 对外: Init + 单一 Task ============================ */
-void AirportDecisionInit(void)
-{
-    AirportDispatchInit();
     AirportMotorInit();
-    AirportPadSwitchInit();
-    AirportDroneInit();
+
+    // 订阅电机命令 / 发布电机反馈
+    airport_motor_sub = SubRegister("airport_motor_cmd", sizeof(Airport_Motor_Cmd_s));
+    airport_motor_pub = PubRegister("airport_motor_feed", sizeof(Airport_Motor_Feed_s));
 }
 
-void AirportDecisionTask(void)
+/* 电机控制核心任务: 取命令 -> SetRef -> 发反馈 */
+void AirportDecisionTask()
 {
-    /* 时间基准用 RTOS 节拍(1 tick = 1ms) */
-    AirportDispatchUpdate(osKernelSysTick());
+    // 1) 取电机命令(无新消息则保持上次)
+    SubGetMessage(airport_motor_sub, &airport_motor_cmd);
 
-    PadSwitchScan();
-    AirportUpdateDroneStates();
-    AirportMotorUpdate();
-    AirportPlanMissions();
+    // 2) 施加到 4 台电机(停止 或 设定目标角)
+    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+    {
+        if (airport_motor_cmd.stop)
+        {
+            StepMotorStop(airport_step[i]);
+            airport_target_degree[i] = EncoderGetAngle(airport_step[i]->encoder); // 目标=当前
+        }
+        else
+        {
+            airport_target_degree[i] = airport_motor_cmd.target_deg[i];
+            StepMotorSetRef(airport_step[i], airport_target_degree[i]);
+        }
+    }
+
+    // 3) 反馈
+    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+    {
+        float angle = EncoderGetAngle(airport_step[i]->encoder);
+        airport_motor_feed.angle_deg[i] = angle;
+        airport_motor_feed.at_target[i] =
+            (fabsf(airport_target_degree[i] - angle) <= AIRPORT_POS_TOL_DEG) ? 1 : 0;
+    }
+    PubPushMessage(airport_motor_pub, &airport_motor_feed);
+
+    // 电机 PID 闭环由 MotorControlTask 的 StepMotorControl() 执行(见 motor_task.c)
 }

@@ -20,6 +20,7 @@
 //#include "upper.h"
 #include "robot_cmd.h"
 #include "airport_decision.h"
+#include "airport_cmd.h"
 #endif
 
 #ifdef PORT_SELFTEST
@@ -40,8 +41,20 @@ __attribute__((noreturn)) static void StartAirportTask(void const *argument)
     LOGINFO("[airport] Airport Task Start");
     for (;;)
     {
-        AirportDecisionTask();
-        osDelay(5); // 200Hz
+        AirportCmdTask();      // 调度(裁判/派单/开关/飞机状态)
+        AirportDecisionTask(); // 电机控制
+        osDelay(5);            // 200Hz
+    }
+}
+
+/* 机场电机控制任务(1kHz): 跑 MotorControlTask -> StepMotorControl 闭环 */
+__attribute__((noreturn)) static void StartAirportMotorTask(void const *argument)
+{
+    (void)argument;
+    for (;;)
+    {
+        MotorControlTask();
+        osDelay(1);
     }
 }
 
@@ -75,10 +88,15 @@ void RobotInit()
 #else
     /* 机场模式: 只做机场应用初始化(注册 4 台带编码器步进电机 + 裁判感知),
        不再初始化机器人云台/底盘/发射(它们依赖已停用的 SPI1/CAN/TIM1/TIM4)。 */
-    AirportDecisionInit();
+    AirportCmdInit();       // 调度 app
+    AirportDecisionInit();  // 电机控制 app
 
     osThreadDef(airport, StartAirportTask, osPriorityAboveNormal, 0, 1024);
     osThreadCreate(osThread(airport), NULL);
+
+    /* 电机控制任务(1kHz) */
+    osThreadDef(airport_motor, StartAirportMotorTask, osPriorityHigh, 0, 512);
+    osThreadCreate(osThread(airport_motor), NULL);
 
     __enable_irq();
 #endif // PORT_SELFTEST

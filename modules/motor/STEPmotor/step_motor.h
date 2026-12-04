@@ -1,14 +1,10 @@
 /**
  * @file step_motor.h
- * @brief D36A + MS42CG(GMR编码器) 步进电机**驱动**模块(纯执行器, 无闭环)
+ * @brief D36A + GMR 编码器 步进电机模块(形式对齐 dji_motor):
+ *        Init + SetRef + Enable/Disable + 全局 Control; 内含 Motor_Controller(PID) 与编码器反馈.
  *
- * 分层: 不直接调用 HAL —— STEP 走 bsp_pwm, DIR/EN 走 bsp_gpio.
- *       闭环(PID/位置)在 app 层(airport_motor)完成, 本模块只负责发 STEP/设方向/使能.
- *
- *    STEP : bsp_pwm 方波, 一个 PWM 周期 = 一个微步
- *    DIR  : bsp_gpio 输出, 方向(仅 STEP 停止时改变)
- *    EN   : bsp_gpio 输出, 高电平使能/锁轴 (D36A)
- *    微步: D36A 拨码决定, 默认 16 微步 => 200*16 = 3200 STEP/圈
+ * 分层: 执行(STEP/DIR/EN)走 bsp_pwm/bsp_gpio; 反馈走 bsp_encoder; 控制器用 Motor_Controller_s
+ *       (modules/motor/motor_def.h, 复用 controller.h PID). 控制环由 MotorControlTask 调用 StepMotorControl().
  */
 #ifndef STEP_MOTOR_H
 #define STEP_MOTOR_H
@@ -17,56 +13,74 @@
 extern "C" {
 #endif
 
-#include "bsp_pwm.h"    /* PWMInstance */
-#include "bsp_gpio.h"   /* GPIOInstance, GPIO_EXTI_MODE_e */
+#include "bsp_pwm.h"
+#include "bsp_gpio.h"
+#include "bsp_encoder.h"
+#include "bsp_can.h"     /* motor_def.h 里的 Motor_Init_Config_s 用到 CAN_Init_Config_s */
+#include "motor_def.h"   /* Motor_Controller_s / Motor_Control_Setting_s / Closeloop_Type_e */
+#include "stdint.h"
 
-#define STEPMOTOR_CNT          8      // 最多步进电机实例数
-#define D36A_DEFAULT_MICROSTEP 16     // D36A 默认细分(与拨码一致)
+#define STEPMOTOR_CNT          8
+#define D36A_DEFAULT_MICROSTEP 16
 
-/* 单路步进电机初始化配置 */
+/* 初始化配置: 硬件 + 编码器 + 控制器参数(三环 PID 中按需填 angle/speed) + 控制设置 */
 typedef struct
 {
-    TIM_HandleTypeDef *htim;        // STEP 生成定时器句柄(已由 CubeMX 配为 PWM)
-    uint32_t step_channel;          // STEP 使用的 TIM 通道, 如 TIM_CHANNEL_1
-
-    GPIO_TypeDef *dir_port;         // 方向引脚
+    TIM_HandleTypeDef *htim;
+    uint32_t step_channel;
+    GPIO_TypeDef *dir_port;
     uint16_t      dir_pin;
-    GPIO_TypeDef *en_port;          // 使能引脚(D36A 高电平使能)
+    GPIO_TypeDef *en_port;
     uint16_t      en_pin;
+    uint8_t  dir_forward_level;
+    uint16_t microstep;
+    float    max_rpm;
 
-    uint8_t  dir_forward_level;     // 正转(+方向)对应 DIR 电平: GPIO_PIN_SET / GPIO_PIN_RESET
-    uint16_t microstep;             // 细分, 传 0 用 D36A_DEFAULT_MICROSTEP
-    float    max_rpm;               // 速度限幅(RPM), <=0 不限
+    Encoder_Init_Config_s encoder_config;   /* 反馈编码器配置(由 StepMotorInit 内部注册) */
+
+    Motor_Controller_Init_s  controller_param_init_config;   /* angle/speed PID */
+    Motor_Control_Setting_s  controller_setting_init_config; /* 闭环类型/方向 */
 } StepMotor_Init_Config_s;
+
+/* 反馈量 */
+typedef struct
+{
+    float total_angle;  /* 累计角度(度) */
+    float speed_dps;    /* 角速度(度/秒) */
+} StepMotor_Measure_s;
 
 typedef struct
 {
     StepMotor_Init_Config_s cfg;
-    uint16_t       steps_per_rev;   // 200 * microstep
-    PWMInstance   *pwm;             // STEP PWM 实例(bsp_pwm)
-    GPIOInstance  *dir_gpio;        // DIR(bsp_gpio)
-    GPIOInstance  *en_gpio;         // EN(bsp_gpio)
+    StepMotor_Measure_s     measure;
+    Motor_Control_Setting_s motor_settings;
+    Motor_Controller_s      motor_controller;
 
-    volatile uint8_t running;       // 1: 正在输出 STEP
-    int8_t         dir;             // +1 正 / -1 反
-    float          target_rpm;      // 最近设定转速(绝对值)
+    PWMInstance  *pwm;
+    GPIOInstance *dir_gpio;
+    GPIOInstance *en_gpio;
+    EncoderInstance *encoder;
+    uint16_t steps_per_rev;
+
+    volatile uint8_t running;
+    int8_t  dir;
+    float   target_rpm;
+    Motor_Working_Type_e stop_flag;
 } StepMotorInstance;
 
-/** @brief 注册一路步进电机, 默认使能(EN有效)且 STEP 停止(低电平) */
-StepMotorInstance *StepMotorRegister(StepMotor_Init_Config_s *init_config);
+/** @brief 注册一路步进电机, 默认使能 */
+StepMotorInstance *StepMotorInit(StepMotor_Init_Config_s *config);
 
-/** @brief 设定转速与方向(开环连续转动). rpm<=0 不动作 */
-void StepMotorSetSpeed(StepMotorInstance *_instance, float rpm, int8_t direction);
+/** @brief 设定参考值(外层闭环目标: 角度环=目标角(度), 速度环=目标角速度(dps), 开环=rpm) */
+void StepMotorSetRef(StepMotorInstance *step, float ref);
 
-/** @brief 停止输出 STEP (仍保持使能/锁轴; 断电请用 StepMotorDisable) */
-void StepMotorStop(StepMotorInstance *_instance);
+/** @brief 启停/使能 */
+void StepMotorEnable(StepMotorInstance *step);
+void StepMotorDisable(StepMotorInstance *step);
+void StepMotorStop(StepMotorInstance *step);   /* 直接停 STEP 输出(仍使能锁轴) */
 
-/** @brief 使能 / 断开 D36A */
-void StepMotorEnable(StepMotorInstance *_instance);
-void StepMotorDisable(StepMotorInstance *_instance);
-
-/** @brief 是否正在输出 STEP */
-uint8_t StepMotorIsRunning(StepMotorInstance *_instance);
+/** @brief 全局控制(在 MotorControlTask 中周期调用, 对所有实例跑 PID 闭环) */
+void StepMotorControl(void);
 
 #ifdef __cplusplus
 }

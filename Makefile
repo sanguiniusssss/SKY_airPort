@@ -140,7 +140,6 @@ modules/motor/HTmotor/HT04.c \
 modules/motor/LKmotor/LK9025.c \
 modules/motor/DMmotor/dmmotor.c \
 modules/motor/STEPmotor/step_motor.c \
-modules/encoder/encoder.c \
 modules/pad_switch/pad_switch.c \
 modules/motor/servo_motor/servo_motor.c \
 modules/motor/motor_task.c \
@@ -161,6 +160,7 @@ application/upper/upper.c \
 application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
 application/airport/airport_decision.c \
+application/airport_cmd/airport_cmd.c \
 application/robot.c
 
 
@@ -241,6 +241,7 @@ C_INCLUDES =  \
 -IMiddlewares/Third_Party/SEGGER/Config \
 -Iapplication/chassis \
 -Iapplication/airport \
+-Iapplication/airport_cmd \
 -Iapplication/upper \
 -Iapplication/shoot \
 -Iapplication/gimbal \
@@ -268,7 +269,6 @@ C_INCLUDES =  \
 -Imodules/motor/LKmotor \
 -Imodules/motor/HTmotor \
 -Imodules/motor/STEPmotor \
--Imodules/encoder \
 -Imodules/pad_switch \
 -Imodules/motor/servo_motor \
 -Imodules/motor/DMmotor \

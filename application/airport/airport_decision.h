@@ -1,8 +1,11 @@
 /**
  * @file airport_decision.h
- * @brief 机场调度决策应用: 裁判分析 -> 选目标/派单/飞机状态机 -> 驱动电机与飞机.
+ * @brief 机场**电机控制**应用(只做电机, chassis.c 形式): 4 台步进电机位置闭环.
  *
- * 类型对齐 2027_field 交接文档(tools/airport.py): MissionAssign / DroneInstance。
+ * 解耦: 本 app 只负责电机。调度/裁判/开关/飞机状态在 airport_cmd app,
+ *       两者通过 message_center 通信:
+ *         订阅 "airport_motor_cmd" (Airport_Motor_Cmd_s 目标角)
+ *         发布 "airport_motor_feed"(Airport_Motor_Feed_s 角度/到位)
  */
 #ifndef AIRPORT_DECISION_H
 #define AIRPORT_DECISION_H
@@ -12,46 +15,24 @@ extern "C" {
 #endif
 
 #include "stdint.h"
-#include "airport_dispatch.h"
 
-/* 无人机状态复用 airport_dispatch.h 的 AirportDroneState_e:
- * CHARGING/READY/PUSHOUT/FLYING/HAULBACK/LOST. */
+#define AIRPORT_MOTOR_CNT 4
 
-/* 任务单(对应决策规范 6.4) */
+/* 电机命令(调度 app -> 本 app) */
 typedef struct
 {
-    uint32_t mission_id;
-    uint32_t sortie_id;
-    uint8_t  drone_id;
-    uint8_t  target_pos;        // 0=R / 1=B
-    uint8_t  max_attempts;      // 1 或 2
-    uint8_t  approach_sector;   // 进近方位 0-3
-    uint8_t  altitude_layer;    // 高度层 0-3
-    uint8_t  launch_slot;       // 起飞时隙
-    uint8_t  return_deadline_s; // 最晚返航(s)
-    uint8_t  min_battery_pct;   // 返航最低电量
-    uint16_t abort_mask;        // 中止掩码(预留)
-    uint8_t  post_destroy_action;
-    uint8_t  landing_pad;
-    int32_t  target_xyz_mm[3];  // 目标坐标(毫米)
-} MissionAssign_t;
+    uint8_t stop;                          // 1: 停止所有电机
+    float   target_deg[AIRPORT_MOTOR_CNT]; // 各电机目标角(度)
+} Airport_Motor_Cmd_s;
 
-/* 无人机实例(带任务单; 命名避开 airport_dispatch 的 AirportDroneInstance_t) */
+/* 电机反馈(本 app -> 调度 app) */
 typedef struct
 {
-    uint8_t  drone_id;
-    uint8_t  pad_id;
-    volatile AirportDroneState_e state;
-    uint8_t  battery_pct;
-    uint32_t mission_id;
-    uint32_t sortie_id;
-    MissionAssign_t mission;
-} AirportDrone_t;
+    float   angle_deg[AIRPORT_MOTOR_CNT];  // 各电机实测角(度)
+    uint8_t at_target[AIRPORT_MOTOR_CNT];  // 各电机是否到位
+} Airport_Motor_Feed_s;
 
-/** @brief 初始化: 裁判感知 + 电机子系统 + 8 路开关 + 4 架飞机实例 */
 void AirportDecisionInit(void);
-
-/** @brief 周期任务: 刷新裁判 + 扫开关 + 电机位置环 + 派单调度 */
 void AirportDecisionTask(void);
 
 #ifdef __cplusplus
