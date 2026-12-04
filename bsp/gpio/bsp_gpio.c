@@ -29,6 +29,10 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 
 GPIOInstance *GPIORegister(GPIO_Init_Config_s *GPIO_config)
 {
+    if (idx >= GPIO_MX_DEVICE_NUM)
+        while (1)
+            ; /* 超过实例上限(现场: 8 开关 + 4 DIR + 4 EN + 4 Z = 20) */
+
     GPIOInstance *ins = (GPIOInstance *)malloc(sizeof(GPIOInstance));
     memset(ins, 0, sizeof(GPIOInstance));
 

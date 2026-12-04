@@ -4,7 +4,7 @@
 #include "gpio.h"
 #include "stdint.h"
 
-#define GPIO_MX_DEVICE_NUM 10
+#define GPIO_MX_DEVICE_NUM 32
 
 /**
  * @brief 用于判断中断来源,注意和CUBEMX中配置一致

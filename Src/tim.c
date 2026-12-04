@@ -11,7 +11,9 @@
 
 /* USER CODE BEGIN 0 */
 /* 编码器 QEI: TIM1(PE9/PE11) TIM2(PA15/PB3) TIM3(PB4/PB5) TIM4(PD12/PD13)
- * 步进 STEP : TIM8(PA5) TIM9(PE6) TIM10(PB8) TIM11(PB9)  每路一通道 PWM
+ * 步进 STEP : TIM8_CH3(PC8) TIM9_CH2(PE6) TIM10_CH1(PB8) TIM11_CH1(PB9)
+ *   注意: PA5 是 TIM8_CH1N(互补通道), 不能当主通道 CH1 用; PE6 是 TIM9_CH2 不是 CH1.
+ *         TIM8_CH1/CH2 在 PC6/PC7, 与 USART6 冲突, 故改用 CH3.
  */
 /* USER CODE END 0 */
 
@@ -57,8 +59,8 @@ static void TIM_EncoderConfig(TIM_HandleTypeDef *h, TIM_TypeDef *inst)
   }
 }
 
-/* 通用: 配置一路步进 STEP PWM (CH1, 初始低速; 运行期由 StepMotor 模块改 PSC/ARR/CCR) */
-static void TIM_StepPwmConfig(TIM_HandleTypeDef *h, TIM_TypeDef *inst)
+/* 通用: 配置一路步进 STEP PWM (指定通道, 初始低速; 运行期由 StepMotor 模块改 PSC/ARR/CCR) */
+static void TIM_StepPwmConfig(TIM_HandleTypeDef *h, TIM_TypeDef *inst, uint32_t channel)
 {
   TIM_ClockConfigTypeDef sClk = {0};
   TIM_MasterConfigTypeDef sM = {0};
@@ -94,7 +96,7 @@ static void TIM_StepPwmConfig(TIM_HandleTypeDef *h, TIM_TypeDef *inst)
   sO.Pulse = 0;
   sO.OCPolarity = TIM_OCPOLARITY_HIGH;
   sO.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(h, &sO, TIM_CHANNEL_1) != HAL_OK)
+  if (HAL_TIM_PWM_ConfigChannel(h, &sO, channel) != HAL_OK)
   {
     Error_Handler();
   }
@@ -104,10 +106,10 @@ void MX_TIM1_Init(void)  { TIM_EncoderConfig(&htim1, TIM1); }
 void MX_TIM2_Init(void)  { TIM_EncoderConfig(&htim2, TIM2); }
 void MX_TIM3_Init(void)  { TIM_EncoderConfig(&htim3, TIM3); }
 void MX_TIM4_Init(void)  { TIM_EncoderConfig(&htim4, TIM4); }
-void MX_TIM8_Init(void)  { TIM_StepPwmConfig(&htim8, TIM8); }
-void MX_TIM9_Init(void)  { TIM_StepPwmConfig(&htim9, TIM9); }
-void MX_TIM10_Init(void) { TIM_StepPwmConfig(&htim10, TIM10); }
-void MX_TIM11_Init(void) { TIM_StepPwmConfig(&htim11, TIM11); }
+void MX_TIM8_Init(void)  { TIM_StepPwmConfig(&htim8, TIM8, TIM_CHANNEL_3); }  /* PC8  = STEP0 */
+void MX_TIM9_Init(void)  { TIM_StepPwmConfig(&htim9, TIM9, TIM_CHANNEL_2); }  /* PE6  = STEP1 */
+void MX_TIM10_Init(void) { TIM_StepPwmConfig(&htim10, TIM10, TIM_CHANNEL_1); } /* PB8  = STEP2 */
+void MX_TIM11_Init(void) { TIM_StepPwmConfig(&htim11, TIM11, TIM_CHANNEL_1); } /* PB9  = STEP3 */
 
 /* MSP: 时钟使能 + GPIO 复用(编码器输入 / STEP 输出) */
 void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *tim_baseHandle)
@@ -161,16 +163,16 @@ void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *tim_baseHandle)
   else if (tim_baseHandle->Instance == TIM8)
   {
     __HAL_RCC_TIM8_CLK_ENABLE();
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-    g.Pin = GPIO_PIN_5;          /* PA5 = STEP1 */
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    g.Pin = GPIO_PIN_8;          /* PC8 = TIM8_CH3 = STEP0 (PA5 只是 CH1N, 不能做主输出) */
     g.Alternate = GPIO_AF3_TIM8;
-    HAL_GPIO_Init(GPIOA, &g);
+    HAL_GPIO_Init(GPIOC, &g);
   }
   else if (tim_baseHandle->Instance == TIM9)
   {
     __HAL_RCC_TIM9_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
-    g.Pin = GPIO_PIN_6;          /* PE6 = STEP2 */
+    g.Pin = GPIO_PIN_6;          /* PE6 = TIM9_CH2 = STEP1 */
     g.Alternate = GPIO_AF3_TIM9;
     HAL_GPIO_Init(GPIOE, &g);
   }
@@ -190,6 +192,13 @@ void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *tim_baseHandle)
     g.Alternate = GPIO_AF3_TIM11;
     HAL_GPIO_Init(GPIOB, &g);
   }
+}
+
+/* HAL_TIM_Encoder_Init 只回调 Encoder_MspInit(默认弱空), 这里复用到 Base 的时钟+GPIO 配置,
+   否则 TIM1~4 的时钟/复用脚不会开启, 编码器计数恒为 0. */
+void HAL_TIM_Encoder_MspInit(TIM_HandleTypeDef *htim)
+{
+  HAL_TIM_Base_MspInit(htim);
 }
 
 void HAL_TIM_Base_MspDeInit(TIM_HandleTypeDef *tim_baseHandle)
