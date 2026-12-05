@@ -702,14 +702,14 @@ static void AirportCopyRefereeData(void)
 /**
  * @brief 初始化机场决策模块。
  *
- * 启动裁判系统串口（huart6），清空运行态/命令接收状态，初始化攻击和前哨。
+ * 启动裁判系统串口（huart4 / UART4），清空运行态/命令接收状态，初始化攻击和前哨。
  * @note 本函数不调用 Update，因为 first Update 需要 app 注入 now_ms。
  */
 void AirportDispatchInit(void)
 {
     uint8_t i;
 
-    s_referee_info = RefereeInit(&huart6);
+    s_referee_info = RefereeInit(&huart4);
 
     memset(&s_run, 0, sizeof(s_run));
     memset(&s_analysis, 0, sizeof(s_analysis));

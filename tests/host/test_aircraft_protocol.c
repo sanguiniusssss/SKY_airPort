@@ -79,10 +79,43 @@ static void test_two_frames_in_one_feed(void) {
     CHECK(c.count == 2);
 }
 
+static int err_count;
+static uint8_t err_reason;
+static void on_error(void *ctx, uint8_t reason) { (void)ctx; err_count++; err_reason = reason; }
+
+static void test_error_crc(void) {
+    uint8_t bad[sizeof MA_FRAME]; memcpy(bad, MA_FRAME, sizeof bad); bad[sizeof bad - 1] ^= 0xFF;
+    AircraftFrameParser_t p; Capture c = {0};
+    err_count = 0; err_reason = 0xFF;
+    AircraftParserInit(&p, on_frame, &c);
+    AircraftParserSetErrorCallback(&p, on_error, NULL);
+    feed(&p, bad, sizeof bad);
+    CHECK(c.count == 0); CHECK(err_count == 1); CHECK(err_reason == AIR_PARSE_ERR_CRC);
+}
+static void test_error_version(void) {
+    uint8_t bad[sizeof MA_FRAME]; memcpy(bad, MA_FRAME, sizeof bad); bad[1] = 0x02;
+    AircraftFrameParser_t p; Capture c = {0};
+    err_count = 0; err_reason = 0xFF;
+    AircraftParserInit(&p, on_frame, &c);
+    AircraftParserSetErrorCallback(&p, on_error, NULL);
+    feed(&p, bad, sizeof bad);
+    CHECK(c.count == 0); CHECK(err_count == 1); CHECK(err_reason == AIR_PARSE_ERR_VERSION);
+}
+static void test_error_length(void) {
+    uint8_t bad[sizeof MA_FRAME]; memcpy(bad, MA_FRAME, sizeof bad); bad[5] = 97; bad[6] = 0;
+    AircraftFrameParser_t p; Capture c = {0};
+    err_count = 0; err_reason = 0xFF;
+    AircraftParserInit(&p, on_frame, &c);
+    AircraftParserSetErrorCallback(&p, on_error, NULL);
+    feed(&p, bad, sizeof bad);
+    CHECK(c.count == 0); CHECK(err_count == 1); CHECK(err_reason == AIR_PARSE_ERR_LENGTH);
+}
+
 int main(void) {
     test_crc_vector(); test_struct_sizes(); test_encode_mission_assign();
     test_parser_single_frame(); test_bad_crc(); test_bad_version();
     test_resync(); test_two_frames_in_one_feed();
+    test_error_crc(); test_error_version(); test_error_length();
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("all aircraft_protocol tests passed\n");
     return 0;

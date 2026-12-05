@@ -263,7 +263,7 @@ static void RefereeLostCallback(void *arg)
 
 /**
  * @brief 初始化裁判系统串口。
- * @param referee_usart_handle 通常为 &huart6（电源管理模块链路）
+ * @param referee_usart_handle 通常为 &huart4（机场项目: 裁判系统接 UART4）
  * @return 解析结果缓存指针
  */
 referee_info_t *RefereeInit(UART_HandleTypeDef *referee_usart_handle)

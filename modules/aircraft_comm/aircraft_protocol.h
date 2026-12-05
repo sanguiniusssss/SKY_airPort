@@ -84,6 +84,13 @@ typedef enum
     AIR_ACK_REJECT = 1,
 } AircraftAckResult_e;
 
+typedef enum
+{
+    AIR_PARSE_ERR_VERSION = 0,
+    AIR_PARSE_ERR_LENGTH,
+    AIR_PARSE_ERR_CRC,
+} AircraftParseError_e;
+
 #pragma pack(push, 1)
 
 /* 0x01 机->库: 停靠/充电时 1Hz */
@@ -160,6 +167,7 @@ uint16_t AircraftProtocolEncode(uint8_t *out, uint8_t type, uint16_t seq,
 
 typedef void (*AircraftFrameCallback_t)(void *ctx, uint8_t type, uint16_t seq,
                                         const uint8_t *payload, uint16_t len);
+typedef void (*AircraftParserErrorCallback_t)(void *ctx, uint8_t reason);
 
 typedef struct
 {
@@ -167,9 +175,12 @@ typedef struct
     uint16_t idx;
     AircraftFrameCallback_t cb;
     void *ctx;
+    AircraftParserErrorCallback_t on_error;
+    void *err_ctx;
 } AircraftFrameParser_t;
 
 void AircraftParserInit(AircraftFrameParser_t *p, AircraftFrameCallback_t cb, void *ctx);
+void AircraftParserSetErrorCallback(AircraftFrameParser_t *p, AircraftParserErrorCallback_t on_error, void *ctx);
 void AircraftParserFeedByte(AircraftFrameParser_t *p, uint8_t byte);
 void AircraftParserFeed(AircraftFrameParser_t *p, const uint8_t *data, uint16_t len);
 

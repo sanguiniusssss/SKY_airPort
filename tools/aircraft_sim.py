@@ -98,6 +98,10 @@ def decode_first(frame: bytes):
     return frames[0] if frames else None
 
 
+def mission_ack_payload(drone_id: int, mission_id: int, accepted: int = 1, reason: int = 0) -> bytes:
+    return struct.pack("<BHBB", drone_id, mission_id & 0xFFFF, accepted, reason)
+
+
 class DroneSim(threading.Thread):
     def __init__(self, serial_mod, port, drone_id, args, stop_event, report_event):
         super().__init__(daemon=True)
@@ -114,6 +118,8 @@ class DroneSim(threading.Thread):
         self.report_mission = 0
         self.pending_report = False
         self.report_next = 0.0
+        self.pending_mission_ack = None
+        self.mack_next = 0.0
         self.silent_until = time.monotonic() + max(0.0, args.silent)
 
     def next_seq(self):
@@ -161,6 +167,18 @@ class DroneSim(threading.Thread):
         self.write(encode(MSG_REPORT, self.report_seq, payload))
         self.report_next = time.monotonic() + 0.2
 
+    def queue_mission_ack(self, mission_id):
+        self.pending_mission_ack = (self.next_seq(), mission_id)
+        self.mack_next = 0.0
+
+    def send_mission_ack(self):
+        seq, mission_id = self.pending_mission_ack
+        accepted = 0 if self.args.reject else 1
+        reason = 2 if self.args.reject else 0  # 2 = LOW_BATTERY (test-only reject path)
+        payload = mission_ack_payload(self.drone_id, mission_id, accepted, reason)
+        self.write(encode(MSG_MISSION_ACK, seq, payload))
+        self.mack_next = time.monotonic() + 0.2
+
     def handle(self, msg_type, seq, payload):
         if msg_type == MSG_ASSIGN and len(payload) == 6:
             mission, drone, tpos, tpart, hits = struct.unpack("<HBBBB", payload)
@@ -170,15 +188,24 @@ class DroneSim(threading.Thread):
             print(f"[drone {self.drone_id}] MissionAssign mission={mission} drone={drone} "
                   f"target={pos} part={part} hits={hits}")
             self.send_ack(msg_type, seq)
+            self.queue_mission_ack(mission)
         elif msg_type == MSG_PUSH and len(payload) == 3:
             mission, push = struct.unpack("<HB", payload)
             print(f"[drone {self.drone_id}] PushOutCmd mission={mission} push={push}")
             self.send_ack(msg_type, seq)
         elif msg_type == MSG_ACK and len(payload) == 5:
             acked_type, acked_seq, result, reason = struct.unpack("<BHBB", payload)
+            print(f"[drone {self.drone_id}] ACK acked_type=0x{acked_type:02X} "
+                  f"seq={acked_seq} result={result} reason={reason}")
             if self.pending_report and acked_type == MSG_REPORT and acked_seq == self.report_seq:
                 self.pending_report = False
                 print(f"[drone {self.drone_id}] MissionReport ACKed (result={result} reason={reason})")
+            if (self.pending_mission_ack is not None
+                    and acked_type == MSG_MISSION_ACK
+                    and acked_seq == self.pending_mission_ack[0]):
+                mission = self.pending_mission_ack[1]
+                self.pending_mission_ack = None
+                print(f"[drone {self.drone_id}] MissionAck ACKed mission={mission}")
         else:
             print(f"[drone {self.drone_id}] unknown type=0x{msg_type:02X} len={len(payload)}")
             self.send_ack(msg_type, seq, result=1, reason=4)
@@ -204,6 +231,8 @@ class DroneSim(threading.Thread):
                         self.send_status()
                     if self.pending_report and now >= self.report_next:
                         self.send_report()
+                    if self.pending_mission_ack is not None and now >= self.mack_next:
+                        self.send_mission_ack()
 
                 time.sleep(0.005)
         finally:
@@ -239,6 +268,7 @@ def self_test() -> int:
     resync = Parser()
     frames = resync.feed(bytes([0x00, 0x11, 0xA5, 0x00]) + ma)
     check("resync after junk", len(frames) == 1 and frames[0][0] == MSG_ASSIGN)
+    check("mission_ack payload", mission_ack_payload(1, 0x1234, 1, 0) == bytes.fromhex("01 34 12 01 00"))
 
     print("self-test PASSED" if failures == 0 else f"self-test FAILED ({failures})")
     return 0 if failures == 0 else 1
@@ -256,6 +286,7 @@ def main() -> int:
     ap.add_argument("--dup", action="store_true")
     ap.add_argument("--crc-error", action="store_true")
     ap.add_argument("--silent", type=float, default=0.0, help="stay silent for N seconds at start")
+    ap.add_argument("--reject", action="store_true", help="reply MissionAck accepted=0 (LOW_BATTERY)")
     args = ap.parse_args()
 
     if args.self_test:

@@ -59,6 +59,22 @@ void AircraftParserInit(AircraftFrameParser_t *p, AircraftFrameCallback_t cb, vo
     p->idx = 0;
     p->cb = cb;
     p->ctx = ctx;
+    p->on_error = NULL;
+    p->err_ctx = NULL;
+}
+
+void AircraftParserSetErrorCallback(AircraftFrameParser_t *p, AircraftParserErrorCallback_t on_error, void *ctx)
+{
+    if (p == NULL)
+        return;
+    p->on_error = on_error;
+    p->err_ctx = ctx;
+}
+
+static void parser_error(AircraftFrameParser_t *p, uint8_t reason)
+{
+    if (p->on_error != NULL)
+        p->on_error(p->err_ctx, reason);
 }
 
 void AircraftParserFeedByte(AircraftFrameParser_t *p, uint8_t byte)
@@ -84,6 +100,7 @@ void AircraftParserFeedByte(AircraftFrameParser_t *p, uint8_t byte)
             return;
         if (p->buf[1] != AIR_PROTOCOL_VERSION)
         {
+            parser_error(p, AIR_PARSE_ERR_VERSION);
             parser_shift(p, 1);
             continue;
         }
@@ -91,6 +108,7 @@ void AircraftParserFeedByte(AircraftFrameParser_t *p, uint8_t byte)
         uint16_t plen = (uint16_t)p->buf[5] | ((uint16_t)p->buf[6] << 8);
         if (plen > AIR_MAX_PAYLOAD)
         {
+            parser_error(p, AIR_PARSE_ERR_LENGTH);
             parser_shift(p, 1);
             continue;
         }
@@ -102,6 +120,7 @@ void AircraftParserFeedByte(AircraftFrameParser_t *p, uint8_t byte)
         uint16_t crc_rx = (uint16_t)p->buf[need - 2] | ((uint16_t)p->buf[need - 1] << 8);
         if (AircraftCrc16(&p->buf[1], (uint16_t)(6u + plen)) != crc_rx)
         {
+            parser_error(p, AIR_PARSE_ERR_CRC);
             parser_shift(p, 1);
             continue;
         }

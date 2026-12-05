@@ -235,6 +235,17 @@ static void ack_enqueue(AircraftLink *link, uint8_t acked_type, uint16_t acked_s
     link->ack_count++;
 }
 
+static void on_parse_error(void *ctx, uint8_t reason)
+{
+    AircraftLink *link = (AircraftLink *)ctx;
+    if (link == NULL)
+        return;
+    if (reason == AIR_PARSE_ERR_CRC)
+        link->stats.crc_err++;
+    else
+        link->stats.frame_err++;
+}
+
 static void on_frame(void *ctx, uint8_t type, uint16_t seq, const uint8_t *payload, uint16_t len)
 {
     AircraftLink *link = (AircraftLink *)ctx;
@@ -343,6 +354,7 @@ AircraftLink *AircraftCommRegister(const AircraftComm_Config_s *cfg)
     memset(link, 0, sizeof(*link));
     link->cfg = *cfg;
     AircraftParserInit(&link->parser, on_frame, link);
+    AircraftParserSetErrorCallback(&link->parser, on_parse_error, link);
 
     USART_Init_Config_s u = {
         .recv_buff_size = AIRCRAFT_RX_BUFF_SIZE,
