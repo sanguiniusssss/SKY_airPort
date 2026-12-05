@@ -22,9 +22,9 @@ struct AircraftLink
     uint32_t last_rx_ms;
     uint8_t seen;
 
-    Aircraft_DroneStatus_s status;
-    Aircraft_MissionReport_s report;
-    Aircraft_MissionAck_s ack;
+    AircraftMsg_s status;
+    AircraftMsg_s report;
+    AircraftMsg_s ack;
     uint8_t status_new;
     uint8_t report_new;
     uint8_t ack_new;
@@ -79,6 +79,8 @@ static void link_rx(AircraftLink *link)
     switch (cmd)
     {
     case AIR_CMD_DRONE_STATUS:
+        link->status = (AircraftMsg_s){0};
+        link->status.cmd = AIR_CMD_DRONE_STATUS;
         link->status.drone_id = link->drone_id;
         link->status.state = (uint8_t)(flags >> 8);
         link->status.battery_pct = (uint8_t)data[0];
@@ -87,6 +89,8 @@ static void link_rx(AircraftLink *link)
         link->status_new = 1;
         break;
     case AIR_CMD_MISSION_REPORT:
+        link->report = (AircraftMsg_s){0};
+        link->report.cmd = AIR_CMD_MISSION_REPORT;
         link->report.drone_id = link->drone_id;
         link->report.mission_id = (uint16_t)data[0];
         link->report.result = (uint8_t)(flags >> 8);
@@ -96,6 +100,8 @@ static void link_rx(AircraftLink *link)
         link->report_new = 1;
         break;
     case AIR_CMD_MISSION_ACK:
+        link->ack = (AircraftMsg_s){0};
+        link->ack.cmd = AIR_CMD_MISSION_ACK;
         link->ack.drone_id = link->drone_id;
         link->ack.mission_id = (uint16_t)data[0];
         link->ack.accepted = (uint8_t)(flags >> 8);
@@ -121,26 +127,29 @@ static uint8_t aircraft_send(AircraftLink *link, uint16_t cmd, uint16_t flags,
     return 0;
 }
 
-uint8_t AircraftCommSendMissionAssign(AircraftLink *link, const Aircraft_MissionAssign_s *msg)
+uint8_t AircraftCommSend(AircraftLink *link, const AircraftMsg_s *msg)
 {
     if (link == NULL || msg == NULL)
         return 1;
 
-    uint16_t flags = (uint16_t)(((uint16_t)(msg->drone_id & 0x0Fu) << 8) |
-                                ((uint16_t)(msg->hit_count & 0x03u) << 4) |
-                                ((uint16_t)(msg->target_part & 0x03u) << 1) |
-                                (uint16_t)(msg->target_pos & 0x01u));
     float data[1] = {(float)msg->mission_id};
-    return aircraft_send(link, AIR_CMD_MISSION_ASSIGN, flags, data, 1);
-}
 
-uint8_t AircraftCommSendPushOut(AircraftLink *link, const Aircraft_PushOutCmd_s *msg)
-{
-    if (link == NULL || msg == NULL)
+    switch (msg->cmd)
+    {
+    case AIR_CMD_MISSION_ASSIGN:
+    {
+        uint16_t flags = (uint16_t)(((uint16_t)(msg->drone_id & 0x0Fu) << 8) |
+                                    ((uint16_t)(msg->hit_count & 0x03u) << 4) |
+                                    ((uint16_t)(msg->target_part & 0x03u) << 1) |
+                                    (uint16_t)(msg->target_pos & 0x01u));
+        return aircraft_send(link, AIR_CMD_MISSION_ASSIGN, flags, data, 1);
+    }
+    case AIR_CMD_PUSH_OUT:
+        return aircraft_send(link, AIR_CMD_PUSH_OUT,
+                             (uint16_t)(msg->will_push_out ? 1u : 0u), data, 1);
+    default:
         return 1;
-    float data[1] = {(float)msg->mission_id};
-    uint16_t flags = (uint16_t)(msg->will_push_out ? 1u : 0u);
-    return aircraft_send(link, AIR_CMD_PUSH_OUT, flags, data, 1);
+    }
 }
 
 AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id)
@@ -167,31 +176,28 @@ AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t dro
     return link;
 }
 
-uint8_t AircraftCommGetStatus(AircraftLink *link, Aircraft_DroneStatus_s *out)
+static uint8_t fetch(AircraftMsg_s *src, uint8_t *flag, AircraftMsg_s *out)
 {
-    if (link == NULL || out == NULL || !link->status_new)
+    if (out == NULL || *flag == 0)
         return 0;
-    *out = link->status;
-    link->status_new = 0;
+    *out = *src;
+    *flag = 0;
     return 1;
 }
 
-uint8_t AircraftCommGetReport(AircraftLink *link, Aircraft_MissionReport_s *out)
+uint8_t AircraftCommGetStatus(AircraftLink *link, AircraftMsg_s *out)
 {
-    if (link == NULL || out == NULL || !link->report_new)
-        return 0;
-    *out = link->report;
-    link->report_new = 0;
-    return 1;
+    return link ? fetch(&link->status, &link->status_new, out) : 0;
 }
 
-uint8_t AircraftCommGetAck(AircraftLink *link, Aircraft_MissionAck_s *out)
+uint8_t AircraftCommGetReport(AircraftLink *link, AircraftMsg_s *out)
 {
-    if (link == NULL || out == NULL || !link->ack_new)
-        return 0;
-    *out = link->ack;
-    link->ack_new = 0;
-    return 1;
+    return link ? fetch(&link->report, &link->report_new, out) : 0;
+}
+
+uint8_t AircraftCommGetAck(AircraftLink *link, AircraftMsg_s *out)
+{
+    return link ? fetch(&link->ack, &link->ack_new, out) : 0;
 }
 
 uint8_t AircraftCommIsOnline(const AircraftLink *link)

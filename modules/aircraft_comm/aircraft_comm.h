@@ -16,7 +16,7 @@
  *                              float[mission_id]
  *   0x82 PushOutCmd    库->机: flags=will_push_out, float[mission_id]
  *
- * 用法: 注册链路 -> 周期 AircraftCommSend*; 在任务里用 AircraftCommGet* 取最新回包.
+ * 用法: AircraftCommRegister -> AircraftCommSend; 任务里用 AircraftCommGet* 轮询回包.
  */
 #ifndef AIRCRAFT_COMM_H
 #define AIRCRAFT_COMM_H
@@ -88,47 +88,36 @@ typedef enum
     AIR_ABORT_OTHER,
 } AircraftAbortReason_e;
 
+/* 机场侧统一的“消息视图”: cmd 区分类型, 只填该类型用到的字段, 其余为 0. */
 typedef struct
 {
-    uint8_t drone_id;
-    uint8_t state;
-    uint8_t battery_pct;
+    uint8_t  cmd;       /* AircraftCmdId_e */
+    uint8_t  drone_id;
+    uint16_t mission_id;
+
+    /* DroneStatus */
+    uint8_t  state;
+    uint8_t  battery_pct;
     uint16_t battery_mv;
-    uint16_t mission_id;
-} Aircraft_DroneStatus_s;
 
-typedef struct
-{
-    uint8_t drone_id;
-    uint16_t mission_id;
-    uint8_t result;
-    uint8_t hits_done;
-    uint8_t abort_reason;
-    uint8_t battery_end_pct;
-} Aircraft_MissionReport_s;
+    /* MissionReport */
+    uint8_t  result;
+    uint8_t  hits_done;
+    uint8_t  abort_reason;
+    uint8_t  battery_end_pct;
 
-typedef struct
-{
-    uint8_t drone_id;
-    uint16_t mission_id;
-    uint8_t accepted;
-    uint8_t reason;
-} Aircraft_MissionAck_s;
+    /* MissionAck */
+    uint8_t  accepted;
+    uint8_t  reason;
 
-typedef struct
-{
-    uint16_t mission_id;
-    uint8_t drone_id;
-    uint8_t target_pos;
-    uint8_t target_part;
-    uint8_t hit_count;
-} Aircraft_MissionAssign_s;
+    /* MissionAssign */
+    uint8_t  target_pos;
+    uint8_t  target_part;
+    uint8_t  hit_count;
 
-typedef struct
-{
-    uint16_t mission_id;
-    uint8_t will_push_out;
-} Aircraft_PushOutCmd_s;
+    /* PushOutCmd */
+    uint8_t  will_push_out;
+} AircraftMsg_s;
 
 typedef struct AircraftLink AircraftLink;
 
@@ -141,16 +130,13 @@ typedef struct
 /** @brief 注册一条链路(按调用顺序对应内部下标); 失败返回 NULL */
 AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
 
-/** @brief 下发任务; 0=成功, 1=参数错误/串口忙 */
-uint8_t AircraftCommSendMissionAssign(AircraftLink *link, const Aircraft_MissionAssign_s *msg);
-
-/** @brief 推出机库指令; 0=成功, 1=参数错误/串口忙 */
-uint8_t AircraftCommSendPushOut(AircraftLink *link, const Aircraft_PushOutCmd_s *msg);
+/** @brief 发送 0x81 MissionAssign 或 0x82 PushOutCmd; 0=成功, 1=参数错误/串口忙 */
+uint8_t AircraftCommSend(AircraftLink *link, const AircraftMsg_s *msg);
 
 /** @brief 取最新回包; 返回 1=有新数据(同时清标志), 0=无 */
-uint8_t AircraftCommGetStatus(AircraftLink *link, Aircraft_DroneStatus_s *out);
-uint8_t AircraftCommGetReport(AircraftLink *link, Aircraft_MissionReport_s *out);
-uint8_t AircraftCommGetAck(AircraftLink *link, Aircraft_MissionAck_s *out);
+uint8_t AircraftCommGetStatus(AircraftLink *link, AircraftMsg_s *out);
+uint8_t AircraftCommGetReport(AircraftLink *link, AircraftMsg_s *out);
+uint8_t AircraftCommGetAck(AircraftLink *link, AircraftMsg_s *out);
 
 /** @brief 链路是否在线(3s 内有合法帧) */
 uint8_t AircraftCommIsOnline(const AircraftLink *link);

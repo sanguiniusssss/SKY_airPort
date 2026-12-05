@@ -80,14 +80,16 @@ A5 | data_length(u16 LE) | CRC8 | cmd_id(u16 LE) | flags(u16 LE) | float... | CR
 
 ```c
 AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
-uint8_t AircraftCommSendMissionAssign(AircraftLink *, const Aircraft_MissionAssign_s *);
-uint8_t AircraftCommSendPushOut(AircraftLink *, const Aircraft_PushOutCmd_s *);
-uint8_t AircraftCommGetStatus(AircraftLink *, Aircraft_DroneStatus_s *);   /* 1=有新数据 */
-uint8_t AircraftCommGetReport(AircraftLink *, Aircraft_MissionReport_s *);
-uint8_t AircraftCommGetAck(AircraftLink *, Aircraft_MissionAck_s *);
+uint8_t AircraftCommSend(AircraftLink *, const AircraftMsg_s *);            /* 0x81 / 0x82 */
+uint8_t AircraftCommGetStatus(AircraftLink *, AircraftMsg_s *);             /* 1=有新数据 */
+uint8_t AircraftCommGetReport(AircraftLink *, AircraftMsg_s *);
+uint8_t AircraftCommGetAck(AircraftLink *, AircraftMsg_s *);
 uint8_t AircraftCommIsOnline(const AircraftLink *);
 void AircraftCommGetStats(const AircraftLink *, AircraftLinkStats_s *);
 ```
+
+**统一消息视图 `AircraftMsg_s`**：一个结构体包含 `cmd / drone_id / mission_id` 及各类消息用到的字段；
+发送/接收时只填该类型用到的字段，其余为 0，用 `cmd` 区分。5 个专用结构体已合并，减少重复字段。
 
 无回调、无注册配置结构：解析结果缓存在链路内，任务里轮询取用；避免业务代码在 UART 中断里执行。
 
