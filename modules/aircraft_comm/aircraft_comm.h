@@ -27,11 +27,7 @@ extern "C" {
 #include "bsp_usart.h"
 #include "seasky_protocol.h"
 
-#define AIRCRAFT_LINK_CNT         4u
-#define AIRCRAFT_LINK_TIMEOUT_MS  3000u
-#define AIRCRAFT_RX_BUFF_SIZE     36u
-#define AIRCRAFT_TX_BUFF_SIZE     36u
-#define AIRCRAFT_MAX_FLOATS       3u
+#define AIRCRAFT_LINK_CNT 4u
 
 typedef enum
 {
@@ -147,8 +143,8 @@ typedef struct
 
 typedef struct
 {
-    uint32_t rx_ok;
-    uint32_t parse_fail;
+    uint32_t rx_ok;      // 累计成功解析出有效帧的次数
+    uint32_t parse_fail; // 累计解析失败的次数(收到垃圾/不完整/坏帧)
 } AircraftLinkStats_s;
 
 /** @brief 注册一条链路(按调用顺序对应内部下标); 失败返回 NULL */
