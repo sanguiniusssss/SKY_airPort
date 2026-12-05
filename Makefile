@@ -140,7 +140,6 @@ modules/motor/HTmotor/HT04.c \
 modules/motor/LKmotor/LK9025.c \
 modules/motor/DMmotor/dmmotor.c \
 modules/motor/STEPmotor/step_motor.c \
-modules/aircraft_comm/aircraft_protocol.c \
 modules/aircraft_comm/aircraft_comm.c \
 modules/pad_switch/pad_switch.c \
 modules/motor/servo_motor/servo_motor.c \

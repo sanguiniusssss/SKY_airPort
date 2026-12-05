@@ -1,7 +1,7 @@
 /**
  * @file aircraft_comm_test.c
  * @brief 临时通信测试应用: 注册 4 条链路, 每 2s 下发固定 MissionAssign, 打印回包.
- *        由 AIRCRAFT_COMM_TEST 宏控制; 验证通过后置 0.
+ *        协议为框架视觉/上位机 Seasky 帧(无 ACK). 由 AIRCRAFT_COMM_TEST 宏控制.
  */
 #include "aircraft_comm_test.h"
 
@@ -42,12 +42,6 @@ static void on_mission_ack(AircraftLink *link, const Aircraft_MissionAck_s *msg)
             drone_of(link), msg->mission_id, msg->accepted, msg->reason);
 }
 
-static void on_tx_fail(AircraftLink *link, uint8_t type, uint16_t seq, uint8_t reason)
-{
-    LOGWARNING("[aircraft] drone=%u tx_fail type=0x%02X seq=%u reason=%u",
-               drone_of(link), type, seq, reason);
-}
-
 static void on_link_change(AircraftLink *link, uint8_t online)
 {
     LOGINFO("[aircraft] drone=%u link %s", drone_of(link), online ? "online" : "offline");
@@ -59,7 +53,6 @@ void AircraftCommTestInit(void)
     cfg.on_drone_status = on_drone_status;
     cfg.on_mission_report = on_mission_report;
     cfg.on_mission_ack = on_mission_ack;
-    cfg.on_tx_fail = on_tx_fail;
     cfg.on_link_change = on_link_change;
 
     cfg.usart_handle = &huart1;
@@ -103,18 +96,18 @@ void AircraftCommTestTask(void)
     ma.hit_count = 2;
 
     ma.drone_id = 1;
-    if (AircraftCommSend(test_link[0], AIR_MSG_MISSION_ASSIGN, &ma, sizeof(ma)) != 0)
+    if (AircraftCommSendMissionAssign(test_link[0], &ma) != 0)
         LOGWARNING("[aircraft] drone=1 send busy");
 
     ma.drone_id = 2;
-    if (AircraftCommSend(test_link[1], AIR_MSG_MISSION_ASSIGN, &ma, sizeof(ma)) != 0)
+    if (AircraftCommSendMissionAssign(test_link[1], &ma) != 0)
         LOGWARNING("[aircraft] drone=2 send busy");
 
     ma.drone_id = 3;
-    if (AircraftCommSend(test_link[2], AIR_MSG_MISSION_ASSIGN, &ma, sizeof(ma)) != 0)
+    if (AircraftCommSendMissionAssign(test_link[2], &ma) != 0)
         LOGWARNING("[aircraft] drone=3 send busy");
 
     ma.drone_id = 4;
-    if (AircraftCommSend(test_link[3], AIR_MSG_MISSION_ASSIGN, &ma, sizeof(ma)) != 0)
+    if (AircraftCommSendMissionAssign(test_link[3], &ma) != 0)
         LOGWARNING("[aircraft] drone=4 send busy");
 }

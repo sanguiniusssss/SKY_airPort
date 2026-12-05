@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
-"""PC drone simulator for the SKY_airPort aircraft UART protocol.
+"""PC drone simulator for the SKY_airPort aircraft link.
 
-The computer acts as one or more drones, connected to the airport board with
-USB-TTL adapters (115200 8N1, common ground).
+Uses the framework's vision / upper-computer protocol (seasky_protocol):
+  A5 | data_length(u16 LE) | CRC8 | cmd_id(u16 LE) | flags(u16 LE) | float... | CRC16
+CRC8  = SHT75 table, init 0x00, poly 0x31, covers the first 3 bytes.
+CRC16 = Modbus (poly 0xA001, init 0xFFFF), covers everything except the last 2 bytes.
+No seq / ACK / retry.
+
+Message mapping:
+  0x01 DroneStatus    drone->airport: flags=(state<<8)|drone_id, float[battery_pct, battery_mv, mission_id]
+  0x02 MissionReport  drone->airport: flags=(result<<8)|hits_done, float[mission_id, abort_reason, battery_end_pct]
+  0x03 MissionAck     drone->airport: flags=(accepted<<8)|reason, float[mission_id]
+  0x81 MissionAssign  airport->drone: flags=(drone_id<<8)|(hit_count<<4)|(target_part<<1)|target_pos,
+                                      float[mission_id]
+  0x82 PushOutCmd     airport->drone: flags=will_push_out, float[mission_id]
 
 Examples:
   python tools/aircraft_sim.py --self-test
-  python tools/aircraft_sim.py --port COM7 --drone-id 1
-  python tools/aircraft_sim.py --ports COM7,COM8,COM9,COM10 --ids 1,2,3,4
+  python tools/aircraft_sim.py --port COM3 --drone-id 1
+  python tools/aircraft_sim.py --ports COM3,COM4,COM5,COM6 --ids 1,2,3,4
 """
 
 import argparse
@@ -17,44 +28,73 @@ import threading
 import time
 
 SOF = 0xA5
-VER = 0x01
-HEADER_LEN = 7
-CRC_LEN = 2
-MAX_PAYLOAD = 96
+OFFSET = 8          # A5 | len(2) | CRC8 | cmd(2) | flags(2)
+MAX_FLOATS = 3
 
-MSG_ACK = 0x00
-MSG_STATUS = 0x01
-MSG_REPORT = 0x02
-MSG_MISSION_ACK = 0x03
-MSG_ASSIGN = 0x81
-MSG_PUSH = 0x82
+CMD_STATUS = 0x01
+CMD_REPORT = 0x02
+CMD_MISSION_ACK = 0x03
+CMD_ASSIGN = 0x81
+CMD_PUSH = 0x82
 
 DRONE_CHARGING = 2
 RESULT_DONE = 1
 
 
-def crc16(data: bytes) -> int:
-    """CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, xorout 0."""
-    crc = 0xFFFF
+def crc8(data: bytes) -> int:
+    """CRC-8, poly 0x31, init 0x00, MSB-first (SHT75 table)."""
+    crc = 0x00
     for b in data:
-        crc ^= b << 8
+        crc ^= b
         for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+            crc = ((crc << 1) ^ 0x31) & 0xFF if (crc & 0x80) else (crc << 1) & 0xFF
     return crc
 
 
-def encode(msg_type: int, seq: int, payload: bytes) -> bytes:
-    if len(payload) > MAX_PAYLOAD:
-        raise ValueError("payload too large")
-    seq &= 0xFFFF
-    body = bytes([VER, msg_type, seq & 0xFF, (seq >> 8) & 0xFF,
-                  len(payload) & 0xFF, (len(payload) >> 8) & 0xFF]) + payload
-    crc = crc16(body)
-    return bytes([SOF]) + body + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
+def crc16(data: bytes) -> int:
+    """CRC-16/MODBUS, poly 0xA001 (reflected), init 0xFFFF."""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0xA001) & 0xFFFF if (crc & 1) else (crc >> 1) & 0xFFFF
+    return crc
+
+
+def encode(cmd: int, flags: int, floats) -> bytes:
+    payload = struct.pack("<%df" % len(floats), *floats) if floats else b""
+    data_len = len(payload) + 2
+    head = bytes([SOF, data_len & 0xFF, (data_len >> 8) & 0xFF])
+    body = head + bytes([crc8(head),
+                         cmd & 0xFF, (cmd >> 8) & 0xFF,
+                         flags & 0xFF, (flags >> 8) & 0xFF]) + payload
+    c = crc16(body)
+    return body + bytes([c & 0xFF, (c >> 8) & 0xFF])
+
+
+def decode(frame: bytes):
+    """Decode one frame (no stream resync). Returns (cmd, flags, floats) or None."""
+    if len(frame) < OFFSET or frame[0] != SOF:
+        return None
+    if crc8(frame[:3]) != frame[3]:
+        return None
+    data_len = frame[1] | (frame[2] << 8)
+    if data_len < 2:
+        return None
+    total = OFFSET + data_len
+    if len(frame) < total:
+        return None
+    if crc16(frame[:total - 2]) != (frame[total - 2] | (frame[total - 1] << 8)):
+        return None
+    cmd = frame[4] | (frame[5] << 8)
+    flags = frame[6] | (frame[7] << 8)
+    n = (data_len - 2) // 4
+    floats = list(struct.unpack("<%df" % n, frame[8:8 + 4 * n])) if n else []
+    return cmd, flags, floats
 
 
 class Parser:
-    """Byte-stream parser with the same resync rules as the firmware."""
+    """Byte-stream parser with SOF resync and CRC validation."""
 
     def __init__(self):
         self.buf = bytearray()
@@ -64,42 +104,34 @@ class Parser:
         frames = []
         while True:
             b = self.buf
-            if not b:
+            idx = b.find(SOF)
+            if idx < 0:
+                self.buf.clear()
                 break
-            if b[0] != SOF:
-                del b[0]
-                continue
-            if len(b) < HEADER_LEN:
+            if idx > 0:
+                del b[:idx]
+            if len(b) < OFFSET:
                 break
-            if b[1] != VER:
+            if crc8(bytes(b[:3])) != b[3]:
                 del b[0]
                 continue
-            plen = b[5] | (b[6] << 8)
-            if plen > MAX_PAYLOAD:
+            data_len = b[1] | (b[2] << 8)
+            if data_len < 2:
                 del b[0]
                 continue
-            need = HEADER_LEN + plen + CRC_LEN
-            if len(b) < need:
+            total = OFFSET + data_len
+            if len(b) < total:
                 break
-            crc_rx = b[need - 2] | (b[need - 1] << 8)
-            if crc16(bytes(b[1:HEADER_LEN + plen])) != crc_rx:
+            if crc16(bytes(b[:total - 2])) != (b[total - 2] | (b[total - 1] << 8)):
                 del b[0]
                 continue
-            msg_type = b[2]
-            seq = b[3] | (b[4] << 8)
-            payload = bytes(b[HEADER_LEN:HEADER_LEN + plen])
-            frames.append((msg_type, seq, payload))
-            del b[:need]
+            cmd = b[4] | (b[5] << 8)
+            flags = b[6] | (b[7] << 8)
+            n = (data_len - 2) // 4
+            floats = list(struct.unpack("<%df" % n, bytes(b[8:8 + 4 * n]))) if n else []
+            frames.append((cmd, flags, floats))
+            del b[:total]
         return frames
-
-
-def decode_first(frame: bytes):
-    frames = Parser().feed(frame)
-    return frames[0] if frames else None
-
-
-def mission_ack_payload(drone_id: int, mission_id: int, accepted: int = 1, reason: int = 0) -> bytes:
-    return struct.pack("<BHBB", drone_id, mission_id & 0xFFFF, accepted, reason)
 
 
 class DroneSim(threading.Thread):
@@ -112,19 +144,9 @@ class DroneSim(threading.Thread):
         self.stop = stop_event
         self.report_event = report_event
         self.parser = Parser()
-        self.seq = 0
         self.last_mission = 0
-        self.report_seq = 0
         self.report_mission = 0
-        self.pending_report = False
-        self.report_next = 0.0
-        self.pending_mission_ack = None
-        self.mack_next = 0.0
         self.silent_until = time.monotonic() + max(0.0, args.silent)
-
-    def next_seq(self):
-        self.seq = (self.seq + 1) & 0xFFFF
-        return self.seq
 
     def silent(self):
         return time.monotonic() < self.silent_until
@@ -132,83 +154,56 @@ class DroneSim(threading.Thread):
     def write(self, frame: bytes):
         try:
             self.ser.write(frame)
-        except Exception as exc:  # serial unplugged
+        except Exception as exc:
             print(f"[drone {self.drone_id}] serial write failed: {exc}")
             self.stop.set()
 
-    def send_ack(self, acked_type, acked_seq, result=0, reason=0):
-        if self.args.drop_ack or self.silent():
-            return
-        payload = struct.pack("<BHBB", acked_type, acked_seq & 0xFFFF, result, reason)
-        self.write(encode(MSG_ACK, acked_seq, payload))
-
     def send_status(self):
-        seq = self.next_seq()
-        payload = struct.pack("<BBBHH", self.drone_id, DRONE_CHARGING,
-                              max(0, min(100, self.args.battery)), 12000, self.last_mission)
-        frame = encode(MSG_STATUS, seq, payload)
+        flags = (DRONE_CHARGING << 8) | self.drone_id
+        frame = encode(CMD_STATUS, flags,
+                       [max(0, min(100, self.args.battery)), 12000.0, float(self.last_mission)])
         if self.args.crc_error:
             bad = bytearray(frame)
             bad[-1] ^= 0xFF
             self.write(bytes(bad))
         self.write(frame)
         if self.args.dup:
-            self.write(frame)  # same seq: airport must ACK but deliver once
+            self.write(frame)
 
-    def start_report(self):
-        self.report_seq = self.next_seq()
-        self.report_mission = (self.report_mission + 1) & 0xFFFF or 1
-        self.pending_report = True
-        self.report_next = 0.0
+    def send_mission_ack(self, mission_id):
+        if self.args.drop_ack or self.silent():
+            return
+        accepted = 0 if self.args.reject else 1
+        reason = 2 if self.args.reject else 0  # 2 = LOW_BATTERY (test-only reject)
+        flags = (accepted << 8) | reason
+        self.write(encode(CMD_MISSION_ACK, flags, [float(mission_id)]))
 
     def send_report(self):
-        payload = struct.pack("<BHBBBB", self.drone_id, self.report_mission,
-                              RESULT_DONE, 1, 0, max(0, min(100, self.args.battery)))
-        self.write(encode(MSG_REPORT, self.report_seq, payload))
-        self.report_next = time.monotonic() + 0.2
+        self.report_mission = (self.report_mission + 1) & 0xFFFF or 1
+        flags = (RESULT_DONE << 8) | 1
+        self.write(encode(CMD_REPORT, flags,
+                          [float(self.report_mission), 0.0, float(self.args.battery)]))
 
-    def queue_mission_ack(self, mission_id):
-        self.pending_mission_ack = (self.next_seq(), mission_id)
-        self.mack_next = 0.0
-
-    def send_mission_ack(self):
-        seq, mission_id = self.pending_mission_ack
-        accepted = 0 if self.args.reject else 1
-        reason = 2 if self.args.reject else 0  # 2 = LOW_BATTERY (test-only reject path)
-        payload = mission_ack_payload(self.drone_id, mission_id, accepted, reason)
-        self.write(encode(MSG_MISSION_ACK, seq, payload))
-        self.mack_next = time.monotonic() + 0.2
-
-    def handle(self, msg_type, seq, payload):
-        if msg_type == MSG_ASSIGN and len(payload) == 6:
-            mission, drone, tpos, tpart, hits = struct.unpack("<HBBBB", payload)
+    def handle(self, cmd, flags, floats):
+        if cmd == CMD_ASSIGN and floats:
+            mission = int(floats[0])
             self.last_mission = mission
-            pos = {0: "R", 1: "B"}.get(tpos, tpos)
-            part = {0: "top", 1: "middle", 2: "bottom"}.get(tpart, tpart)
-            print(f"[drone {self.drone_id}] MissionAssign mission={mission} drone={drone} "
-                  f"target={pos} part={part} hits={hits}")
-            self.send_ack(msg_type, seq)
-            self.queue_mission_ack(mission)
-        elif msg_type == MSG_PUSH and len(payload) == 3:
-            mission, push = struct.unpack("<HB", payload)
+            target_pos = flags & 0x01
+            target_part = (flags >> 1) & 0x03
+            hit_count = (flags >> 4) & 0x03
+            drone_id = (flags >> 8) & 0x0F
+            pos = {0: "R", 1: "B"}.get(target_pos, target_pos)
+            part = {0: "top", 1: "middle", 2: "bottom"}.get(target_part, target_part)
+            print(f"[drone {self.drone_id}] MissionAssign mission={mission} drone={drone_id} "
+                  f"target={pos} part={part} hits={hit_count}")
+            self.send_mission_ack(mission)
+        elif cmd == CMD_PUSH and floats:
+            mission = int(floats[0])
+            push = flags & 0x01
             print(f"[drone {self.drone_id}] PushOutCmd mission={mission} push={push}")
-            self.send_ack(msg_type, seq)
-        elif msg_type == MSG_ACK and len(payload) == 5:
-            acked_type, acked_seq, result, reason = struct.unpack("<BHBB", payload)
-            print(f"[drone {self.drone_id}] ACK acked_type=0x{acked_type:02X} "
-                  f"seq={acked_seq} result={result} reason={reason}")
-            if self.pending_report and acked_type == MSG_REPORT and acked_seq == self.report_seq:
-                self.pending_report = False
-                print(f"[drone {self.drone_id}] MissionReport ACKed (result={result} reason={reason})")
-            if (self.pending_mission_ack is not None
-                    and acked_type == MSG_MISSION_ACK
-                    and acked_seq == self.pending_mission_ack[0]):
-                mission = self.pending_mission_ack[1]
-                self.pending_mission_ack = None
-                print(f"[drone {self.drone_id}] MissionAck ACKed mission={mission}")
         else:
-            print(f"[drone {self.drone_id}] unknown type=0x{msg_type:02X} len={len(payload)}")
-            self.send_ack(msg_type, seq, result=1, reason=4)
+            print(f"[drone {self.drone_id}] unknown cmd=0x{cmd:02X} flags=0x{flags:04X} "
+                  f"floats={len(floats)}")
 
     def run(self):
         last_status = time.monotonic() - 1.0
@@ -217,22 +212,18 @@ class DroneSim(threading.Thread):
             while not self.stop.is_set():
                 data = self.ser.read(128)
                 if data:
-                    for msg_type, seq, payload in self.parser.feed(data):
-                        self.handle(msg_type, seq, payload)
+                    for cmd, flags, floats in self.parser.feed(data):
+                        self.handle(cmd, flags, floats)
 
                 now = time.monotonic()
                 if self.report_event.is_set():
                     self.report_event.clear()
-                    self.start_report()
-
-                if not self.silent():
-                    if now - last_status >= 1.0:
-                        last_status = now
-                        self.send_status()
-                    if self.pending_report and now >= self.report_next:
+                    if not self.silent():
                         self.send_report()
-                    if self.pending_mission_ack is not None and now >= self.mack_next:
-                        self.send_mission_ack()
+
+                if not self.silent() and now - last_status >= 1.0:
+                    last_status = now
+                    self.send_status()
 
                 time.sleep(0.005)
         finally:
@@ -240,8 +231,6 @@ class DroneSim(threading.Thread):
 
 
 def self_test() -> int:
-    ma = bytes.fromhex("A5 01 81 01 00 06 00 34 12 01 01 01 02 E2 02")
-    ds = bytes.fromhex("A5 01 01 01 00 07 00 01 02 5A E0 2E 00 00 68 7E")
     failures = 0
 
     def check(name, cond):
@@ -250,43 +239,44 @@ def self_test() -> int:
         if not cond:
             failures += 1
 
-    check("encode MissionAssign", encode(MSG_ASSIGN, 1, bytes.fromhex("34 12 01 01 01 02")) == ma)
-    check("encode DroneStatus", encode(MSG_STATUS, 1, bytes.fromhex("01 02 5A E0 2E 00 00")) == ds)
+    check("crc8 poly 0x31", crc8(b"\x01") == 0x31)
+    check("crc16 modbus 123456789", crc16(b"123456789") == 0x4B37)
 
-    frame = decode_first(ma)
-    check("decode MissionAssign", frame is not None and frame[0] == MSG_ASSIGN and frame[1] == 1
-          and frame[2] == bytes.fromhex("34 12 01 01 01 02"))
+    frame = encode(CMD_ASSIGN, (1 << 8) | (2 << 4) | (1 << 1) | 1, [float(0x1234)])
+    decoded = decode(frame)
+    check("encode/decode roundtrip", decoded is not None and decoded[0] == CMD_ASSIGN
+          and decoded[1] == ((1 << 8) | (2 << 4) | (1 << 1) | 1)
+          and int(decoded[2][0]) == 0x1234)
 
-    both = Parser()
-    frames = both.feed(ma + ds)
+    parser = Parser()
+    frames = parser.feed(frame + frame)
     check("two frames in one chunk", len(frames) == 2)
 
-    bad = bytearray(ma)
+    bad = bytearray(frame)
     bad[-1] ^= 0xFF
-    check("bad CRC rejected", decode_first(bytes(bad)) is None)
+    check("bad CRC rejected", decode(bytes(bad)) is None)
 
-    resync = Parser()
-    frames = resync.feed(bytes([0x00, 0x11, 0xA5, 0x00]) + ma)
-    check("resync after junk", len(frames) == 1 and frames[0][0] == MSG_ASSIGN)
-    check("mission_ack payload", mission_ack_payload(1, 0x1234, 1, 0) == bytes.fromhex("01 34 12 01 00"))
+    parser = Parser()
+    frames = parser.feed(bytes([0x00, 0x11, 0xA5, 0x00]) + frame)
+    check("resync after junk", len(frames) == 1 and frames[0][0] == CMD_ASSIGN)
 
     print("self-test PASSED" if failures == 0 else f"self-test FAILED ({failures})")
     return 0 if failures == 0 else 1
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="SKY_airPort drone simulator")
+    ap = argparse.ArgumentParser(description="SKY_airPort drone simulator (vision protocol)")
     ap.add_argument("--self-test", action="store_true")
-    ap.add_argument("--port", help="single serial port, e.g. COM7")
+    ap.add_argument("--port", help="single serial port, e.g. COM3")
     ap.add_argument("--drone-id", type=int, default=1)
-    ap.add_argument("--ports", help="comma list, e.g. COM7,COM8,COM9,COM10")
+    ap.add_argument("--ports", help="comma list, e.g. COM3,COM4,COM5,COM6")
     ap.add_argument("--ids", help="comma list matching --ports, e.g. 1,2,3,4")
     ap.add_argument("--battery", type=int, default=90)
-    ap.add_argument("--drop-ack", action="store_true")
-    ap.add_argument("--dup", action="store_true")
-    ap.add_argument("--crc-error", action="store_true")
+    ap.add_argument("--drop-ack", action="store_true", help="do not reply MissionAck")
+    ap.add_argument("--reject", action="store_true", help="reply MissionAck accepted=0")
+    ap.add_argument("--dup", action="store_true", help="send each DroneStatus twice")
+    ap.add_argument("--crc-error", action="store_true", help="also send a corrupted DroneStatus")
     ap.add_argument("--silent", type=float, default=0.0, help="stay silent for N seconds at start")
-    ap.add_argument("--reject", action="store_true", help="reply MissionAck accepted=0 (LOW_BATTERY)")
     args = ap.parse_args()
 
     if args.self_test:
