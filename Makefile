@@ -140,6 +140,8 @@ modules/motor/HTmotor/HT04.c \
 modules/motor/LKmotor/LK9025.c \
 modules/motor/DMmotor/dmmotor.c \
 modules/motor/STEPmotor/step_motor.c \
+modules/aircraft_comm/aircraft_protocol.c \
+modules/aircraft_comm/aircraft_comm.c \
 modules/pad_switch/pad_switch.c \
 modules/motor/servo_motor/servo_motor.c \
 modules/motor/motor_task.c \
@@ -269,6 +271,7 @@ C_INCLUDES =  \
 -Imodules/motor/LKmotor \
 -Imodules/motor/HTmotor \
 -Imodules/motor/STEPmotor \
+-Imodules/aircraft_comm \
 -Imodules/pad_switch \
 -Imodules/motor/servo_motor \
 -Imodules/motor/DMmotor \
