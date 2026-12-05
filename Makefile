@@ -163,6 +163,7 @@ application/shoot/shoot.c \
 application/cmd/robot_cmd.c \
 application/airport/airport_decision.c \
 application/airport_cmd/airport_cmd.c \
+application/aircraft_comm_test/aircraft_comm_test.c \
 application/robot.c
 
 
@@ -244,6 +245,7 @@ C_INCLUDES =  \
 -Iapplication/chassis \
 -Iapplication/airport \
 -Iapplication/airport_cmd \
+-Iapplication/aircraft_comm_test \
 -Iapplication/upper \
 -Iapplication/shoot \
 -Iapplication/gimbal \

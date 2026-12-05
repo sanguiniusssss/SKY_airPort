@@ -2,6 +2,8 @@
 #include "robot.h"
 #include "robot_def.h"
 #include "robot_task.h"
+#include "aircraft_comm.h"
+#include "aircraft_comm_test.h"
 
 // 编译warning,提醒开发者修改机器人参数
 #ifndef ROBOT_DEF_PARAM_WARNING
@@ -43,6 +45,10 @@ __attribute__((noreturn)) static void StartAirportTask(void const *argument)
     {
         AirportCmdTask();      // 调度(裁判/派单/开关/飞机状态)
         AirportDecisionTask(); // 电机控制
+#if AIRCRAFT_COMM_TEST
+        AircraftCommTask();
+        AircraftCommTestTask();
+#endif
         osDelay(5);            // 200Hz
     }
 }
@@ -90,6 +96,9 @@ void RobotInit()
        不再初始化机器人云台/底盘/发射(它们依赖已停用的 SPI1/CAN/TIM1/TIM4)。 */
     AirportCmdInit();       // 调度 app
     AirportDecisionInit();  // 电机控制 app
+#if AIRCRAFT_COMM_TEST
+    AircraftCommTestInit();
+#endif
 
     osThreadDef(airport, StartAirportTask, osPriorityAboveNormal, 0, 1024);
     osThreadCreate(osThread(airport), NULL);
