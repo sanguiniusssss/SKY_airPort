@@ -15,6 +15,8 @@
  *   0x81 MissionAssign 库->机: flags=(drone_id<<8)|(hit_count<<4)|(target_part<<1)|target_pos,
  *                              float[mission_id]
  *   0x82 PushOutCmd    库->机: flags=will_push_out, float[mission_id]
+ *
+ * 用法: 注册链路 -> 周期 AircraftCommSend*; 在任务里用 AircraftCommGet* 取最新回包.
  */
 #ifndef AIRCRAFT_COMM_H
 #define AIRCRAFT_COMM_H
@@ -132,23 +134,12 @@ typedef struct AircraftLink AircraftLink;
 
 typedef struct
 {
-    UART_HandleTypeDef *usart_handle;
-    uint8_t drone_id;
-
-    void (*on_drone_status)(AircraftLink *, const Aircraft_DroneStatus_s *);
-    void (*on_mission_report)(AircraftLink *, const Aircraft_MissionReport_s *);
-    void (*on_mission_ack)(AircraftLink *, const Aircraft_MissionAck_s *);
-    void (*on_link_change)(AircraftLink *, uint8_t online);
-} AircraftComm_Config_s;
-
-typedef struct
-{
-    uint32_t rx_ok;      // 累计成功解析出有效帧的次数
-    uint32_t parse_fail; // 累计解析失败的次数(收到垃圾/不完整/坏帧)
+    uint32_t rx_ok;
+    uint32_t parse_fail;
 } AircraftLinkStats_s;
 
 /** @brief 注册一条链路(按调用顺序对应内部下标); 失败返回 NULL */
-AircraftLink *AircraftCommRegister(const AircraftComm_Config_s *cfg);
+AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
 
 /** @brief 下发任务; 0=成功, 1=参数错误/串口忙 */
 uint8_t AircraftCommSendMissionAssign(AircraftLink *link, const Aircraft_MissionAssign_s *msg);
@@ -156,8 +147,13 @@ uint8_t AircraftCommSendMissionAssign(AircraftLink *link, const Aircraft_Mission
 /** @brief 推出机库指令; 0=成功, 1=参数错误/串口忙 */
 uint8_t AircraftCommSendPushOut(AircraftLink *link, const Aircraft_PushOutCmd_s *msg);
 
-/** @brief 链路在线检测(3s 无合法帧判离线), 建议 200Hz 调用 */
-void AircraftCommTask(void);
+/** @brief 取最新回包; 返回 1=有新数据(同时清标志), 0=无 */
+uint8_t AircraftCommGetStatus(AircraftLink *link, Aircraft_DroneStatus_s *out);
+uint8_t AircraftCommGetReport(AircraftLink *link, Aircraft_MissionReport_s *out);
+uint8_t AircraftCommGetAck(AircraftLink *link, Aircraft_MissionAck_s *out);
+
+/** @brief 链路是否在线(3s 内有合法帧) */
+uint8_t AircraftCommIsOnline(const AircraftLink *link);
 
 /** @brief 读取统计 */
 void AircraftCommGetStats(const AircraftLink *link, AircraftLinkStats_s *out);

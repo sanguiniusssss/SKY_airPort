@@ -70,23 +70,26 @@ A5 | data_length(u16 LE) | CRC8 | cmd_id(u16 LE) | flags(u16 LE) | float... | CR
 
 ## 6. 链路行为
 
-- 接收：`bsp_usart` 的 DMA+IDLE 回调里调用 `get_protocol_info()`；长度校验（`data_length` ≤ 2+4×3、`last_recv_len` 足够）后按 cmd 分发。
+- 接收：`bsp_usart` 的 DMA+IDLE 回调里调用 `get_protocol_info()`；长度校验（`data_length` ≤ 2+4×3、`last_recv_len` 足够）后按 cmd 存入对应结构体并置 new 标志。
 - 发送：`get_protocol_send_data()` 组帧到每链路静态 `tx_buf`，`USARTSend(..., DMA)`；发前检查 `huart->gState == READY`，忙则返回 1。
-- 在线检测：收到合法帧刷新 `last_rx_ms`；3s 无合法帧 → OFFLINE 回调。
+- 取数据：任务里轮询 `AircraftCommGetStatus/Report/Ack()`（返回是否有新数据）。
+- 在线：`AircraftCommIsOnline()` 现算（3s 内有合法帧）。
 - 统计：`rx_ok / parse_fail`。
 
 ## 7. 对外 API
 
 ```c
-AircraftLink *AircraftCommRegister(const AircraftComm_Config_s *cfg);
+AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
 uint8_t AircraftCommSendMissionAssign(AircraftLink *, const Aircraft_MissionAssign_s *);
 uint8_t AircraftCommSendPushOut(AircraftLink *, const Aircraft_PushOutCmd_s *);
-void AircraftCommTask(void);                 /* 200Hz: 在线检测 */
+uint8_t AircraftCommGetStatus(AircraftLink *, Aircraft_DroneStatus_s *);   /* 1=有新数据 */
+uint8_t AircraftCommGetReport(AircraftLink *, Aircraft_MissionReport_s *);
+uint8_t AircraftCommGetAck(AircraftLink *, Aircraft_MissionAck_s *);
+uint8_t AircraftCommIsOnline(const AircraftLink *);
 void AircraftCommGetStats(const AircraftLink *, AircraftLinkStats_s *);
 ```
 
-回调：`on_drone_status / on_mission_report / on_mission_ack / on_link_change`。
-配置：`usart_handle`、`drone_id`、回调。
+无回调、无注册配置结构：解析结果缓存在链路内，任务里轮询取用；避免业务代码在 UART 中断里执行。
 
 ## 8. 回环验证
 

@@ -46,7 +46,6 @@ __attribute__((noreturn)) static void StartAirportTask(void const *argument)
         AirportCmdTask();      // 调度(裁判/派单/开关/飞机状态)
         AirportDecisionTask(); // 电机控制
 #if AIRCRAFT_COMM_TEST
-        AircraftCommTask();
         AircraftCommTestTask();
 #endif
         osDelay(5);            // 200Hz

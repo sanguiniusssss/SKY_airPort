@@ -1,6 +1,6 @@
 /**
  * @file aircraft_comm_test.c
- * @brief 临时通信测试应用: 注册 4 条链路, 每 2s 下发固定 MissionAssign, 打印回包.
+ * @brief 临时通信测试应用: 注册 4 条链路, 每 2s 下发固定 MissionAssign, 轮询打印回包.
  *        协议为框架视觉/上位机 Seasky 帧(无 ACK). 由 AIRCRAFT_COMM_TEST 宏控制.
  */
 #include "aircraft_comm_test.h"
@@ -14,62 +14,32 @@
 
 static AircraftLink *test_link[AIRCRAFT_LINK_CNT];
 
-static uint8_t drone_of(AircraftLink *link)
+static void poll_messages(AircraftLink *link)
 {
-    for (uint8_t i = 0; i < AIRCRAFT_LINK_CNT; i++)
-        if (test_link[i] == link)
-            return (uint8_t)(i + 1u);
-    return 0;
-}
+    Aircraft_DroneStatus_s st;
+    Aircraft_MissionReport_s rp;
+    Aircraft_MissionAck_s ak;
 
-static void on_drone_status(AircraftLink *link, const Aircraft_DroneStatus_s *msg)
-{
-    LOGINFO("[aircraft] drone=%u status state=%u battery=%u%% mv=%u mission=%u",
-            drone_of(link), msg->drone_id, msg->state, msg->battery_pct,
-            msg->battery_mv, msg->mission_id);
-}
+    if (AircraftCommGetStatus(link, &st))
+        LOGINFO("[aircraft] drone=%u status state=%u battery=%u%% mv=%u mission=%u",
+                st.drone_id, st.state, st.battery_pct, st.battery_mv, st.mission_id);
 
-static void on_mission_report(AircraftLink *link, const Aircraft_MissionReport_s *msg)
-{
-    LOGINFO("[aircraft] drone=%u report mission=%u result=%u hits=%u abort=%u batt=%u%%",
-            drone_of(link), msg->mission_id, msg->result, msg->hits_done,
-            msg->abort_reason, msg->battery_end_pct);
-}
+    if (AircraftCommGetReport(link, &rp))
+        LOGINFO("[aircraft] drone=%u report mission=%u result=%u hits=%u abort=%u batt=%u%%",
+                rp.drone_id, rp.mission_id, rp.result, rp.hits_done,
+                rp.abort_reason, rp.battery_end_pct);
 
-static void on_mission_ack(AircraftLink *link, const Aircraft_MissionAck_s *msg)
-{
-    LOGINFO("[aircraft] drone=%u mission_ack id=%u accepted=%u reason=%u",
-            drone_of(link), msg->mission_id, msg->accepted, msg->reason);
-}
-
-static void on_link_change(AircraftLink *link, uint8_t online)
-{
-    LOGINFO("[aircraft] drone=%u link %s", drone_of(link), online ? "online" : "offline");
+    if (AircraftCommGetAck(link, &ak))
+        LOGINFO("[aircraft] drone=%u mission_ack id=%u accepted=%u reason=%u",
+                ak.drone_id, ak.mission_id, ak.accepted, ak.reason);
 }
 
 void AircraftCommTestInit(void)
 {
-    AircraftComm_Config_s cfg = {0};
-    cfg.on_drone_status = on_drone_status;
-    cfg.on_mission_report = on_mission_report;
-    cfg.on_mission_ack = on_mission_ack;
-    cfg.on_link_change = on_link_change;
-
-    cfg.usart_handle = &huart1;
-    cfg.drone_id = 1;
-    test_link[0] = AircraftCommRegister(&cfg);
-
-    cfg.usart_handle = &huart2;
-    cfg.drone_id = 2;
-    test_link[1] = AircraftCommRegister(&cfg);
-
-    cfg.usart_handle = &huart3;
-    cfg.drone_id = 3;
-    test_link[2] = AircraftCommRegister(&cfg);
-
-    cfg.usart_handle = &huart6;
-    cfg.drone_id = 4;
-    test_link[3] = AircraftCommRegister(&cfg);
+    test_link[0] = AircraftCommRegister(&huart1, 1);
+    test_link[1] = AircraftCommRegister(&huart2, 2);
+    test_link[2] = AircraftCommRegister(&huart3, 3);
+    test_link[3] = AircraftCommRegister(&huart6, 4);
 
     if (test_link[0] == NULL) LOGERROR("[aircraft] drone=1 register failed");
     if (test_link[1] == NULL) LOGERROR("[aircraft] drone=2 register failed");
@@ -83,31 +53,36 @@ void AircraftCommTestTask(void)
     static uint16_t mission_id;
 
     uint32_t now = osKernelSysTick();
-    if ((uint32_t)(now - last_send_ms) < TEST_SEND_PERIOD_MS)
-        return;
-    last_send_ms = now;
+    if ((uint32_t)(now - last_send_ms) >= TEST_SEND_PERIOD_MS)
+    {
+        last_send_ms = now;
+        mission_id++;
 
-    mission_id++;
+        Aircraft_MissionAssign_s ma = {0};
+        ma.mission_id = mission_id;
+        ma.target_pos = (mission_id & 1u) ? AIR_TARGET_B : AIR_TARGET_R;
+        ma.target_part = AIR_PART_MIDDLE;
+        ma.hit_count = 2;
 
-    Aircraft_MissionAssign_s ma = {0};
-    ma.mission_id = mission_id;
-    ma.target_pos = (mission_id & 1u) ? AIR_TARGET_B : AIR_TARGET_R;
-    ma.target_part = AIR_PART_MIDDLE;
-    ma.hit_count = 2;
+        ma.drone_id = 1;
+        if (AircraftCommSendMissionAssign(test_link[0], &ma) != 0)
+            LOGWARNING("[aircraft] drone=1 send busy");
 
-    ma.drone_id = 1;
-    if (AircraftCommSendMissionAssign(test_link[0], &ma) != 0)
-        LOGWARNING("[aircraft] drone=1 send busy");
+        ma.drone_id = 2;
+        if (AircraftCommSendMissionAssign(test_link[1], &ma) != 0)
+            LOGWARNING("[aircraft] drone=2 send busy");
 
-    ma.drone_id = 2;
-    if (AircraftCommSendMissionAssign(test_link[1], &ma) != 0)
-        LOGWARNING("[aircraft] drone=2 send busy");
+        ma.drone_id = 3;
+        if (AircraftCommSendMissionAssign(test_link[2], &ma) != 0)
+            LOGWARNING("[aircraft] drone=3 send busy");
 
-    ma.drone_id = 3;
-    if (AircraftCommSendMissionAssign(test_link[2], &ma) != 0)
-        LOGWARNING("[aircraft] drone=3 send busy");
+        ma.drone_id = 4;
+        if (AircraftCommSendMissionAssign(test_link[3], &ma) != 0)
+            LOGWARNING("[aircraft] drone=4 send busy");
+    }
 
-    ma.drone_id = 4;
-    if (AircraftCommSendMissionAssign(test_link[3], &ma) != 0)
-        LOGWARNING("[aircraft] drone=4 send busy");
+    poll_messages(test_link[0]);
+    poll_messages(test_link[1]);
+    poll_messages(test_link[2]);
+    poll_messages(test_link[3]);
 }

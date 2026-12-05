@@ -1,6 +1,7 @@
 /**
  * @file aircraft_comm.c
  * @brief 4 路飞机链路: 复用 seasky_protocol 的视觉/上位机帧与 CRC, 无 seq/ACK.
+ *        中断里只做解析与缓存, 业务在任务里通过 AircraftCommGet* 轮询.
  */
 #include "aircraft_comm.h"
 
@@ -16,10 +17,18 @@
 struct AircraftLink
 {
     USARTInstance *usart;
-    AircraftComm_Config_s cfg;
+    uint8_t drone_id;
     uint8_t tx_buf[TX_BUFF_SIZE];
     uint32_t last_rx_ms;
-    uint8_t online;
+    uint8_t seen;
+
+    Aircraft_DroneStatus_s status;
+    Aircraft_MissionReport_s report;
+    Aircraft_MissionAck_s ack;
+    uint8_t status_new;
+    uint8_t report_new;
+    uint8_t ack_new;
+
     AircraftLinkStats_s stats;
 };
 
@@ -65,56 +74,34 @@ static void link_rx(AircraftLink *link)
 
     link->stats.rx_ok++;
     link->last_rx_ms = osKernelSysTick();
-    if (!link->online)
-    {
-        link->online = 1;
-        if (link->cfg.on_link_change)
-            link->cfg.on_link_change(link, 1);
-    }
-
-    uint8_t drone_id = link->cfg.drone_id;
+    link->seen = 1;
 
     switch (cmd)
     {
     case AIR_CMD_DRONE_STATUS:
-    {
-        Aircraft_DroneStatus_s msg = {
-            .drone_id = drone_id,
-            .state = (uint8_t)(flags >> 8),
-            .battery_pct = (uint8_t)data[0],
-            .battery_mv = (uint16_t)data[1],
-            .mission_id = (uint16_t)data[2],
-        };
-        if (link->cfg.on_drone_status)
-            link->cfg.on_drone_status(link, &msg);
+        link->status.drone_id = link->drone_id;
+        link->status.state = (uint8_t)(flags >> 8);
+        link->status.battery_pct = (uint8_t)data[0];
+        link->status.battery_mv = (uint16_t)data[1];
+        link->status.mission_id = (uint16_t)data[2];
+        link->status_new = 1;
         break;
-    }
     case AIR_CMD_MISSION_REPORT:
-    {
-        Aircraft_MissionReport_s msg = {
-            .drone_id = drone_id,
-            .mission_id = (uint16_t)data[0],
-            .result = (uint8_t)(flags >> 8),
-            .hits_done = (uint8_t)(flags & 0xFF),
-            .abort_reason = (uint8_t)data[1],
-            .battery_end_pct = (uint8_t)data[2],
-        };
-        if (link->cfg.on_mission_report)
-            link->cfg.on_mission_report(link, &msg);
+        link->report.drone_id = link->drone_id;
+        link->report.mission_id = (uint16_t)data[0];
+        link->report.result = (uint8_t)(flags >> 8);
+        link->report.hits_done = (uint8_t)(flags & 0xFF);
+        link->report.abort_reason = (uint8_t)data[1];
+        link->report.battery_end_pct = (uint8_t)data[2];
+        link->report_new = 1;
         break;
-    }
     case AIR_CMD_MISSION_ACK:
-    {
-        Aircraft_MissionAck_s msg = {
-            .drone_id = drone_id,
-            .mission_id = (uint16_t)data[0],
-            .accepted = (uint8_t)(flags >> 8),
-            .reason = (uint8_t)(flags & 0xFF),
-        };
-        if (link->cfg.on_mission_ack)
-            link->cfg.on_mission_ack(link, &msg);
+        link->ack.drone_id = link->drone_id;
+        link->ack.mission_id = (uint16_t)data[0];
+        link->ack.accepted = (uint8_t)(flags >> 8);
+        link->ack.reason = (uint8_t)(flags & 0xFF);
+        link->ack_new = 1;
         break;
-    }
     default:
         break;
     }
@@ -156,20 +143,20 @@ uint8_t AircraftCommSendPushOut(AircraftLink *link, const Aircraft_PushOutCmd_s 
     return aircraft_send(link, AIR_CMD_PUSH_OUT, flags, data, 1);
 }
 
-AircraftLink *AircraftCommRegister(const AircraftComm_Config_s *cfg)
+AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id)
 {
-    if (cfg == NULL || cfg->usart_handle == NULL || g_link_count >= AIRCRAFT_LINK_CNT)
+    if (usart_handle == NULL || g_link_count >= AIRCRAFT_LINK_CNT)
         return NULL;
 
     uint8_t idx = g_link_count;
     AircraftLink *link = &g_links[idx];
     memset(link, 0, sizeof(*link));
-    link->cfg = *cfg;
+    link->drone_id = drone_id;
 
     USART_Init_Config_s u = {
         .recv_buff_size = RX_BUFF_SIZE,
         .Init_Choice = USART_INIT_NORMAL,
-        .usart_handle = cfg->usart_handle,
+        .usart_handle = usart_handle,
         .module_callback = rx_cb_table[idx],
     };
     link->usart = USARTRegister(&u);
@@ -180,20 +167,38 @@ AircraftLink *AircraftCommRegister(const AircraftComm_Config_s *cfg)
     return link;
 }
 
-void AircraftCommTask(void)
+uint8_t AircraftCommGetStatus(AircraftLink *link, Aircraft_DroneStatus_s *out)
 {
-    uint32_t now = osKernelSysTick();
+    if (link == NULL || out == NULL || !link->status_new)
+        return 0;
+    *out = link->status;
+    link->status_new = 0;
+    return 1;
+}
 
-    for (uint8_t i = 0; i < g_link_count; i++)
-    {
-        AircraftLink *link = &g_links[i];
-        if (link->online && (uint32_t)(now - link->last_rx_ms) > LINK_TIMEOUT_MS)
-        {
-            link->online = 0;
-            if (link->cfg.on_link_change)
-                link->cfg.on_link_change(link, 0);
-        }
-    }
+uint8_t AircraftCommGetReport(AircraftLink *link, Aircraft_MissionReport_s *out)
+{
+    if (link == NULL || out == NULL || !link->report_new)
+        return 0;
+    *out = link->report;
+    link->report_new = 0;
+    return 1;
+}
+
+uint8_t AircraftCommGetAck(AircraftLink *link, Aircraft_MissionAck_s *out)
+{
+    if (link == NULL || out == NULL || !link->ack_new)
+        return 0;
+    *out = link->ack;
+    link->ack_new = 0;
+    return 1;
+}
+
+uint8_t AircraftCommIsOnline(const AircraftLink *link)
+{
+    if (link == NULL || !link->seen)
+        return 0;
+    return (uint32_t)(osKernelSysTick() - link->last_rx_ms) <= LINK_TIMEOUT_MS;
 }
 
 void AircraftCommGetStats(const AircraftLink *link, AircraftLinkStats_s *out)
