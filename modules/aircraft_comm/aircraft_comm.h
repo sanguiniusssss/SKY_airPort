@@ -44,6 +44,9 @@ typedef struct
 /** @brief 注册一条链路(按调用顺序对应内部下标); 失败返回 NULL */
 AircraftLink *AircraftCommRegister(const AircraftComm_Config_s *cfg);
 
+/** @brief 入队一帧业务数据(payload 为 packed 结构体); 0=成功, 1=参数错误/队列满 */
+uint8_t AircraftCommSend(AircraftLink *link, uint8_t type, const void *payload, uint16_t len);
+
 /** @brief 链路层周期任务, 建议 200Hz 调用 */
 void AircraftCommTask(void);
 
