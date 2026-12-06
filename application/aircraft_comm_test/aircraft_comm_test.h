@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 #ifndef AIRCRAFT_COMM_TEST
-#define AIRCRAFT_COMM_TEST 1 /* 验证完成后改为 0 */
+#define AIRCRAFT_COMM_TEST 0 /* 已接入 airport_cmd, 测试应用关闭 */
 #endif
 
 void AircraftCommTestInit(void);

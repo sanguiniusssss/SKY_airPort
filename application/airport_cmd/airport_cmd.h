@@ -42,8 +42,8 @@ typedef struct
 /* 任务单(对应决策规范 6.4) */
 typedef struct
 {
-    uint32_t mission_id;
-    uint32_t sortie_id;
+    uint16_t mission_id;
+    uint16_t sortie_id;
     uint8_t  drone_id;
     uint8_t  target_pos;
     uint8_t  max_attempts;
@@ -65,8 +65,18 @@ typedef struct
     uint8_t  pad_id;
     volatile AirportDroneState_e state;
     uint8_t  battery_pct;
-    uint32_t mission_id;
-    uint32_t sortie_id;
+    uint16_t battery_mv;
+
+    uint32_t charge_reached_ms; /* 首次达到可飞电压的时刻(0=未达到) */
+    uint8_t  mission_pending;   /* 已派单, 等待 MissionAck */
+    uint8_t  mission_acked;     /* 飞机已确认收到任务 */
+    uint32_t assign_start_ms;   /* 首次下发任务的时刻(用于超时) */
+    uint32_t last_assign_ms;    /* 最近一次重发任务的时刻 */
+    uint8_t  push_started;      /* 推出电机已启动 */
+    uint32_t last_push_cmd_ms;  /* 最近一次重发 PushOutCmd 的时刻 */
+
+    uint16_t mission_id;
+    uint16_t sortie_id;
     MissionAssign_t mission;
 } AirportDrone_t;
 

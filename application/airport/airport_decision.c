@@ -16,10 +16,6 @@
 #define AIRPORT_MAX_RPM     120.0f    // 电机速度/输出限幅
 #define AIRPORT_POS_TOL_DEG 0.5f      // 到位容差(度)
 
-/* ---- 电机测试: 让电机0 正向持续旋转(测完改 0 恢复正常) ---- */
-#define AIRPORT_MOTOR_TEST_SPIN 1     // 1=测试(电机0持续正转), 0=正常
-#define AIRPORT_MOTOR_TEST_RPM  8.0f // 测试转速(rpm); 若方向反了改成负值
-
 /* 机场电机应用包含的模块与信息存储 */
 static StepMotorInstance *airport_step[AIRPORT_MOTOR_CNT];   // 4 台步进电机
 static float              airport_target_degree[AIRPORT_MOTOR_CNT];
@@ -31,7 +27,7 @@ static Airport_Motor_Cmd_s   airport_motor_cmd;   // 订阅到的命令
 static Airport_Motor_Feed_s  airport_motor_feed;  // 发布的反馈
 
 /* 初始化 4 台步进电机(复用一份配置, 逐台改引脚; 无循环) */
-static void AirportMotorInit()
+ void  AirportDecisionInit(void)
 {
     StepMotor_Init_Config_s step_config =
     {
@@ -115,20 +111,7 @@ static void AirportMotorInit()
     airport_step[3] = StepMotorInit(&step_config);
 
     airport_target_degree[0] = airport_target_degree[1] = airport_target_degree[2] = airport_target_degree[3] = 0.0f;
-
-#if AIRPORT_MOTOR_TEST_SPIN
-    // 测试: 全部改为开环(SetRef 视为目标 rpm), 便于电机0 持续旋转、其余给 0
-    airport_step[0]->motor_settings.outer_loop_type = OPEN_LOOP;
-    airport_step[1]->motor_settings.outer_loop_type = OPEN_LOOP;
-    airport_step[2]->motor_settings.outer_loop_type = OPEN_LOOP;
-    airport_step[3]->motor_settings.outer_loop_type = OPEN_LOOP;
-#endif
-}
-
-void AirportDecisionInit()
-{
-    AirportMotorInit();
-
+    
     // 订阅电机命令 / 发布电机反馈
     airport_motor_sub = SubRegister("airport_motor_cmd", sizeof(Airport_Motor_Cmd_s));
     airport_motor_pub = PubRegister("airport_motor_feed", sizeof(Airport_Motor_Feed_s));
@@ -140,14 +123,6 @@ void AirportDecisionTask()
     // 1) 取电机命令(无新消息则保持上次)
     SubGetMessage(airport_motor_sub, &airport_motor_cmd);
 
-#if AIRPORT_MOTOR_TEST_SPIN
-    // 测试: 电机0 正向持续旋转(开环 rpm), 其余给 0(停); 忽略调度命令
-    StepMotorSetRef(airport_step[0], AIRPORT_MOTOR_TEST_RPM);
-    StepMotorSetRef(airport_step[1], 0.0f);
-    StepMotorSetRef(airport_step[2], 0.0f);
-    StepMotorSetRef(airport_step[3], 0.0f);
-    airport_target_degree[0] = EncoderGetAngle(airport_step[0]->encoder); // 供反馈
-#else
     // 2) 施加到 4 台电机(停止 或 设定目标角)
     for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
     {
@@ -162,15 +137,13 @@ void AirportDecisionTask()
             StepMotorSetRef(airport_step[i], airport_target_degree[i]);
         }
     }
-#endif
 
     // 3) 反馈
     for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
     {
         float angle = EncoderGetAngle(airport_step[i]->encoder);
         airport_motor_feed.angle_deg[i] = angle;
-        airport_motor_feed.at_target[i] =
-            (fabsf(airport_target_degree[i] - angle) <= AIRPORT_POS_TOL_DEG) ? 1 : 0;
+        airport_motor_feed.at_target[i] =(fabsf(airport_target_degree[i] - angle) <= AIRPORT_POS_TOL_DEG) ? 1 : 0;
     }
     PubPushMessage(airport_motor_pub, &airport_motor_feed);
 

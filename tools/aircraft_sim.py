@@ -161,7 +161,8 @@ class DroneSim(threading.Thread):
     def send_status(self):
         flags = (DRONE_CHARGING << 8) | self.drone_id
         frame = encode(CMD_STATUS, flags,
-                       [max(0, min(100, self.args.battery)), 12000.0, float(self.last_mission)])
+                       [max(0, min(100, self.args.battery)), float(self.args.mv),
+                        float(self.last_mission)])
         if self.args.crc_error:
             bad = bytearray(frame)
             bad[-1] ^= 0xFF
@@ -171,7 +172,7 @@ class DroneSim(threading.Thread):
             self.write(frame)
 
     def send_mission_ack(self, mission_id):
-        if self.args.drop_ack or self.silent():
+        if self.args.no_mission_ack or self.silent():
             return
         accepted = 0 if self.args.reject else 1
         reason = 2 if self.args.reject else 0  # 2 = LOW_BATTERY (test-only reject)
@@ -271,8 +272,10 @@ def main() -> int:
     ap.add_argument("--drone-id", type=int, default=1)
     ap.add_argument("--ports", help="comma list, e.g. COM3,COM4,COM5,COM6")
     ap.add_argument("--ids", help="comma list matching --ports, e.g. 1,2,3,4")
-    ap.add_argument("--battery", type=int, default=90)
-    ap.add_argument("--drop-ack", action="store_true", help="do not reply MissionAck")
+    ap.add_argument("--battery", type=int, default=90, help="battery percent reported in DroneStatus")
+    ap.add_argument("--mv", type=int, default=12500, help="battery voltage in mV (airport uses this)")
+    ap.add_argument("--no-mission-ack", "--drop-ack", dest="no_mission_ack",
+                    action="store_true", help="do not reply MissionAck")
     ap.add_argument("--reject", action="store_true", help="reply MissionAck accepted=0")
     ap.add_argument("--dup", action="store_true", help="send each DroneStatus twice")
     ap.add_argument("--crc-error", action="store_true", help="also send a corrupted DroneStatus")

@@ -74,22 +74,22 @@ A5 | data_length(u16 LE) | CRC8 | cmd_id(u16 LE) | flags(u16 LE) | float... | CR
 - 发送：`get_protocol_send_data()` 组帧到每链路静态 `tx_buf`，`USARTSend(..., DMA)`；发前检查 `huart->gState == READY`，忙则返回 1。
 - 取数据：任务里轮询 `AircraftCommGetStatus/Report/Ack()`（返回是否有新数据）。
 - 在线：`AircraftCommIsOnline()` 现算（3s 内有合法帧）。
-- 统计：`rx_ok / parse_fail`。
+- 统计：`rx_ok_cnt / parse_fail_cnt`。
 
 ## 7. 对外 API
 
 ```c
-AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
-uint8_t AircraftCommSend(AircraftLink *, const AircraftMsg_s *);            /* 0x81 / 0x82 */
-uint8_t AircraftCommGetStatus(AircraftLink *, AircraftMsg_s *);             /* 1=有新数据 */
-uint8_t AircraftCommGetReport(AircraftLink *, AircraftMsg_s *);
-uint8_t AircraftCommGetAck(AircraftLink *, AircraftMsg_s *);
-uint8_t AircraftCommIsOnline(const AircraftLink *);
-void AircraftCommGetStats(const AircraftLink *, AircraftLinkStats_s *);
+AircraftLinkInstance *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
+uint8_t AircraftCommSend(AircraftLinkInstance *, const AircraftMessage_s *);        /* 0x81 / 0x82 */
+uint8_t AircraftCommGetStatus(AircraftLinkInstance *, AircraftMessage_s *);         /* 1=有新数据 */
+uint8_t AircraftCommGetReport(AircraftLinkInstance *, AircraftMessage_s *);
+uint8_t AircraftCommGetMissionAck(AircraftLinkInstance *, AircraftMessage_s *);
+uint8_t AircraftCommIsOnline(const AircraftLinkInstance *);
+void AircraftCommGetStats(const AircraftLinkInstance *, AircraftLinkStats_s *);
 ```
 
-**统一消息视图 `AircraftMsg_s`**：一个结构体包含 `cmd / drone_id / mission_id` 及各类消息用到的字段；
-发送/接收时只填该类型用到的字段，其余为 0，用 `cmd` 区分。5 个专用结构体已合并，减少重复字段。
+**统一消息视图 `AircraftMessage_s`**：一个结构体包含 `cmd_id / drone_id / mission_id` 及各类消息用到的字段；
+发送/接收时只填该类型用到的字段，其余为 0，用 `cmd_id` 区分。5 个专用结构体已合并，减少重复字段。
 
 无回调、无注册配置结构：解析结果缓存在链路内，任务里轮询取用；避免业务代码在 UART 中断里执行。
 
@@ -103,7 +103,7 @@ void AircraftCommGetStats(const AircraftLink *, AircraftLinkStats_s *);
   ```
 - 期望：机场每 2s 下发 `MissionAssign`（模拟器打印）；模拟器每秒发 `DroneStatus`、收到任务后发 `MissionAck`。
 - **无 ACK 的代价**：机→库方向没有链路层确认。机场是否收到，用 `AircraftCommGetStats` 的 `rx_ok` 观察（VOFA/GDB），或由上层业务（例如任务状态变化）间接确认。
-- 异常注入：`--drop-ack`（不回 MissionAck）、`--reject`（MissionAck accepted=0）、`--dup`、`--crc-error`、`--silent N`。
+- 异常注入：`--no-mission-ack`（不回 MissionAck，旧名 `--drop-ack` 仍可用）、`--reject`（MissionAck accepted=0）、`--dup`、`--crc-error`、`--silent N`。
 
 ## 9. 非目标 / 风险
 

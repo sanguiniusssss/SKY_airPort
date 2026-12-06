@@ -29,120 +29,96 @@ extern "C" {
 #include "bsp_usart.h"
 #include "seasky_protocol.h"
 
-#define AIRCRAFT_LINK_CNT 4u
+#define AIRCRAFT_LINK_CNT 4u /* 最多同时管理的飞机链路数(4 路) */
 
 typedef enum
 {
-    AIR_CMD_DRONE_STATUS   = 0x01,
-    AIR_CMD_MISSION_REPORT = 0x02,
-    AIR_CMD_MISSION_ACK    = 0x03,
-    AIR_CMD_MISSION_ASSIGN = 0x81,
-    AIR_CMD_PUSH_OUT       = 0x82,
+    AIR_CMD_DRONE_STATUS   = 0x01, /* 上行 机->库: 周期性上报飞机状态(电量/飞行阶段) */
+    AIR_CMD_MISSION_REPORT = 0x02, /* 上行 机->库: 任务结束后的结果汇报(完成/中止+原因) */
+    AIR_CMD_MISSION_ACK    = 0x03, /* 上行 机->库: 对下发任务的接受/拒绝应答 */
+    AIR_CMD_MISSION_ASSIGN = 0x81, /* 下行 库->机: 向指定飞机下发任务(目标/部位/命中数) */
+    AIR_CMD_PUSH_OUT       = 0x82, /* 下行 库->机: 放行指令(命令无人机推出机库起飞) */
 } AircraftCmdId_e;
 
 typedef enum
 {
-    AIR_DRONE_ABSENT = 0,
-    AIR_DRONE_DOCKED,
-    AIR_DRONE_CHARGING,
-    AIR_DRONE_READY,
-    AIR_DRONE_ARMED,
-    AIR_DRONE_FLYING,
-    AIR_DRONE_RETURNING,
-    AIR_DRONE_FAULT,
-    AIR_DRONE_LOST,
+    AIR_DRONE_ABSENT = 0,   /* 不在机库/未被识别 */
+    AIR_DRONE_DOCKED,       /* 已停泊入坞 */
+    AIR_DRONE_CHARGING,     /* 充电中 */
+    AIR_DRONE_READY,        /* 就绪: 可接收任务 */
+    AIR_DRONE_ARMED,        /* 已解锁上电待命 */
+    AIR_DRONE_FLYING,       /* 起飞飞行中 */
+    AIR_DRONE_RETURNING,    /* 任务结束返航中 */
+    AIR_DRONE_FAULT,        /* 自身故障 */
+    AIR_DRONE_LOST,         /* 失联(超时无状态帧) */
 } AircraftDroneState_e;
 
 typedef enum
 {
-    AIR_RESULT_UNFINISHED = 0,
-    AIR_RESULT_DONE,
-    AIR_RESULT_ABORTED,
+    AIR_RESULT_UNFINISHED = 0, /* 任务未完成(进行中或未出结果) */
+    AIR_RESULT_DONE,           /* 任务完成 */
 } AircraftMissionResult_e;
 
 typedef enum
 {
-    AIR_TARGET_R = 0,
-    AIR_TARGET_B = 1,
+    AIR_TARGET_R = 0, /* 目标=红色方(装甲) */
+    AIR_TARGET_B = 1, /* 目标=蓝色方(装甲) */
 } AircraftTargetPos_e;
 
 /* 规则上空中撞击只对中部装甲计分; 上/下仅作为字段保留 */
 typedef enum
 {
-    AIR_PART_TOP = 0,
-    AIR_PART_MIDDLE,
-    AIR_PART_BOTTOM,
+    AIR_PART_TOP = 0,    /* 上装甲(字段保留, 空中撞击不计分) */
+    AIR_PART_MIDDLE,     /* 中装甲(唯一计分部位) */
+    AIR_PART_BOTTOM,     /* 下装甲(字段保留) */
 } AircraftTargetPart_e;
 
-typedef enum
-{
-    AIR_ABORT_NONE = 0,
-    AIR_ABORT_TARGET_DEAD,
-    AIR_ABORT_TARGET_FRIENDLY,
-    AIR_ABORT_ROTATION_UNSUITABLE,
-    AIR_ABORT_VISION_LOST,
-    AIR_ABORT_BATTERY_LOW,
-    AIR_ABORT_TIMEOUT,
-    AIR_ABORT_GEOFENCE,
-    AIR_ABORT_COLLISION_RISK,
-    AIR_ABORT_OTHER,
-} AircraftAbortReason_e;
-
-/* 机场侧统一的“消息视图”: cmd 区分类型, 只填该类型用到的字段, 其余为 0. */
+/* 机场侧统一的"消息视图": cmd_id 区分类型, 只填该类型用到的字段, 其余为 0. */
 typedef struct
 {
-    uint8_t  cmd;       /* AircraftCmdId_e */
-    uint8_t  drone_id;
-    uint16_t mission_id;
+    uint8_t  cmd_id;       /* 消息类型标识(AircraftCmdId_e), 决定下边哪些字段有效 */
+    uint8_t  drone_id;     /* 飞机编号(1~15): 上行由链路自动回填, 下行指定目标机 */
+    uint16_t mission_id;   /* 任务编号: 所有消息共用, 用于任务配对追踪 */
 
-    /* DroneStatus */
-    uint8_t  state;
-    uint8_t  battery_pct;
-    uint16_t battery_mv;
+    /* DroneStatus (0x01) 机->库 定期状态心脏 */
+    uint16_t battery_mv;    /* 电池电压 mV */
 
-    /* MissionReport */
-    uint8_t  result;
-    uint8_t  hits_done;
-    uint8_t  abort_reason;
-    uint8_t  battery_end_pct;
+    /* MissionReport (0x02) 机->库 任务结果 */
+    uint8_t  result;         /* 任务结果(AircraftMissionResult_e) */
 
-    /* MissionAck */
-    uint8_t  accepted;
-    uint8_t  reason;
+    /* MissionAssign (0x81) 库->机 下发任务 */
+    uint8_t  target_pos;   /* 目标方(AircraftTargetPos_e R/B) */
+    uint8_t  target_part;  /* 撞击部位(AircraftTargetPart_e) */
+    uint8_t  hit_count;    /* 要求命中数(2bit, 0~3) */
 
-    /* MissionAssign */
-    uint8_t  target_pos;
-    uint8_t  target_part;
-    uint8_t  hit_count;
+    /* PushOutCmd (0x82) 库->机 放行 */
+    uint8_t  will_push_out; /* 1=命令推出机库起飞 0=不放行 */
+} AircraftMessage_s;
 
-    /* PushOutCmd */
-    uint8_t  will_push_out;
-} AircraftMsg_s;
-
-typedef struct AircraftLink AircraftLink;
+typedef struct AircraftLinkInstance AircraftLinkInstance; /* 前向声明: 链路实例实体定义在 .c 内部 */
 
 typedef struct
 {
-    uint32_t rx_ok;
-    uint32_t parse_fail;
+    uint32_t rx_ok_cnt;      /* 成功解析的帧数 */
+    uint32_t parse_fail_cnt; /* 解析失败次数 */
 } AircraftLinkStats_s;
 
 /** @brief 注册一条链路(按调用顺序对应内部下标); 失败返回 NULL */
-AircraftLink *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
+AircraftLinkInstance *AircraftCommRegister(UART_HandleTypeDef *usart_handle, uint8_t drone_id);
 
 /** @brief 发送 0x81 MissionAssign 或 0x82 PushOutCmd; 0=成功, 1=参数错误/串口忙 */
-uint8_t AircraftCommSend(AircraftLink *link, const AircraftMsg_s *msg);
+uint8_t AircraftCommSend(AircraftLinkInstance *link_instance, const AircraftMessage_s *message);
 
 /** @brief 取最新回包; 返回 1=有新数据(同时清标志), 0=无 */
-uint8_t AircraftCommGetStatus(AircraftLink *link, AircraftMsg_s *out);
-uint8_t AircraftCommGetReport(AircraftLink *link, AircraftMsg_s *out);
-uint8_t AircraftCommGetAck(AircraftLink *link, AircraftMsg_s *out);
+uint8_t AircraftCommGetStatus(AircraftLinkInstance *link_instance, AircraftMessage_s *out_message);
+uint8_t AircraftCommGetReport(AircraftLinkInstance *link_instance, AircraftMessage_s *out_message);
+uint8_t AircraftCommGetMissionAck(AircraftLinkInstance *link_instance, AircraftMessage_s *out_message);
 
 /** @brief 链路是否在线(3s 内有合法帧) */
-uint8_t AircraftCommIsOnline(const AircraftLink *link);
+uint8_t AircraftCommIsOnline(const AircraftLinkInstance *link_instance);
 
 /** @brief 读取统计 */
-void AircraftCommGetStats(const AircraftLink *link, AircraftLinkStats_s *out);
+void AircraftCommGetStats(const AircraftLinkInstance *link_instance, AircraftLinkStats_s *out_stats);
 
 #ifdef __cplusplus
 }
