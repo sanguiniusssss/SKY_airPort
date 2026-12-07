@@ -15,6 +15,7 @@
 #include "message_center.h"
 #include "cmsis_os.h"
 #include "aircraft_comm.h"
+#include "remote_control.h"
 #include "usart.h"
 
 /* ---- 充电 / 派单参数 ---- */
@@ -28,10 +29,28 @@
 #define AIRPORT_ASSIGN_TIMEOUT_MS  2000u    /* 任务确认超时 */
 #define AIRPORT_RESERVE_DRONES     1        /* 至少留 1 架守家 */
 
+/* ---- 遥控调试参数 ---- */
+#define AIRPORT_RC_MAX_DPS     180.0f   /* 摇杆满偏时的角度增量速度(度/秒) */
+#define AIRPORT_RC_DEADBAND    30       /* 摇杆死区(raw, 满偏为 660) */
+
+/* 遥控左拨杆 -> 控制模式 */
+enum
+{
+    AIRPORT_CTRL_AUTO = 0,  /* 下: 自动派单(离线默认) */
+    AIRPORT_CTRL_MANUAL,    /* 中: 遥控器直接控制 4 台电机 */
+    AIRPORT_CTRL_SAFE,      /* 上: 无力保护(EN 断电) */
+};
+
 static AirportDrone_t     airport_drone[AIRPORT_DRONE_CNT];
 static PadSwitchInstance *airport_pad_switch[PAD_SWITCH_CNT];
 static float              airport_target_degree[AIRPORT_MOTOR_CNT];
 static AircraftLinkInstance *aircraft_link[AIRPORT_DRONE_CNT];
+
+static RC_ctrl_t *airport_rc;
+static uint8_t    airport_control_mode = AIRPORT_CTRL_AUTO;
+static uint32_t   airport_manual_last_ms;
+static float      airport_manual_low[AIRPORT_MOTOR_CNT];  /* 遥控切入时的行程下限 */
+static float      airport_manual_high[AIRPORT_MOTOR_CNT]; /* 遥控切入时的行程上限 */
 
 static struct
 {
@@ -150,6 +169,109 @@ static void AirportUpdateLandingSwitches(uint32_t now_ms)
         if (landed && !pad_landed_prev[pad])
             AirportRequestPull(pad, now_ms);
         pad_landed_prev[pad] = landed;
+    }
+}
+
+/* ---------------- 遥控调试 ---------------- */
+
+/* 左拨杆: 上=无力保护, 中=遥控, 下=自动; 离线默认自动 */
+static uint8_t AirportReadControlMode(void)
+{
+    if (airport_rc == NULL || !RemoteControlIsOnline())
+        return AIRPORT_CTRL_AUTO;
+
+    uint8_t sw = airport_rc[TEMP].rc.switch_left;
+    if (switch_is_up(sw))
+        return AIRPORT_CTRL_SAFE;
+    if (switch_is_mid(sw))
+        return AIRPORT_CTRL_MANUAL;
+    return AIRPORT_CTRL_AUTO;
+}
+
+/* 切出自动模式: 撤销未起飞任务、停止自动动作, 且不主动拉回 */
+static void AirportDropMissions(void)
+{
+    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; i++)
+    {
+        AirportDrone_t *drone = &airport_drone[i];
+
+        if (drone->state == AIRPORT_DRONE_PUSHOUT)
+        {
+            AircraftMessage_s push = {0};
+            push.cmd_id = AIR_CMD_PUSH_OUT;
+            push.drone_id = (uint8_t)(drone->drone_id + 1u);
+            push.mission_id = drone->mission_id;
+            push.will_push_out = 0;
+            AircraftCommSend(aircraft_link[i], &push);
+            drone->state = AIRPORT_DRONE_READY;
+        }
+
+        drone->mission_pending = 0;
+        drone->mission_acked = 0;
+        drone->assign_start_ms = 0;
+        drone->last_assign_ms = 0;
+        drone->mission_id = 0;
+        drone->push_started = 0;
+        drone->last_push_cmd_ms = 0;
+    }
+
+    for (uint8_t m = 0; m < AIRPORT_MOTOR_CNT; m++)
+        motor_state[m].busy = 0;
+    for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
+        pad_pull_pending[pad] = 0;
+}
+
+static void AirportSetControlMode(uint8_t mode, uint32_t now_ms)
+{
+    if (mode == airport_control_mode)
+        return;
+
+    airport_control_mode = mode;
+    AirportDropMissions();
+    airport_manual_last_ms = now_ms;
+
+    /* 目标对齐实测角度, 避免切换瞬间电机跳变 */
+    if (mode != AIRPORT_CTRL_SAFE)
+        for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+            airport_target_degree[i] = airport_motor_feed.angle_deg[i];
+
+    /* 遥控行程限制以切入位置为基准, 前后各一个行程 */
+    if (mode == AIRPORT_CTRL_MANUAL)
+        for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+        {
+            airport_manual_low[i]  = airport_target_degree[i] - AIRPORT_STROKE_DEG;
+            airport_manual_high[i] = airport_target_degree[i] + AIRPORT_STROKE_DEG;
+        }
+}
+
+/* 两个摇杆 4 通道各控制一台电机, 杆量积分成目标角 */
+static void AirportManualDrive(uint32_t now_ms)
+{
+    uint32_t elapsed_ms = now_ms - airport_manual_last_ms;
+    airport_manual_last_ms = now_ms;
+    if (elapsed_ms > 50u)
+        elapsed_ms = 50u; /* 任务卡顿时限幅, 防止单步过大 */
+    float dt = (float)elapsed_ms * 0.001f;
+
+    int16_t stick[AIRPORT_MOTOR_CNT] = {
+        airport_rc[TEMP].rc.rocker_l1, /* 左竖直 -> m0(推出) */
+        airport_rc[TEMP].rc.rocker_l_, /* 左水平 -> m1(拉回) */
+        airport_rc[TEMP].rc.rocker_r_, /* 右水平 -> m2(拉回) */
+        airport_rc[TEMP].rc.rocker_r1, /* 右竖直 -> m3(推出) */
+    };
+
+    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+    {
+        if (stick[i] <= AIRPORT_RC_DEADBAND && stick[i] >= -AIRPORT_RC_DEADBAND)
+            continue;
+
+        float delta = (float)stick[i] / (float)(RC_CH_VALUE_MAX - RC_CH_VALUE_OFFSET) *
+                      AIRPORT_RC_MAX_DPS * dt;
+        airport_target_degree[i] += delta;
+        if (airport_target_degree[i] > airport_manual_high[i])
+            airport_target_degree[i] = airport_manual_high[i];
+        else if (airport_target_degree[i] < airport_manual_low[i])
+            airport_target_degree[i] = airport_manual_low[i];
     }
 }
 
@@ -490,6 +612,9 @@ void AirportCmdInit(void)
     aircraft_link[2] = AircraftCommRegister(&huart3, 3);
     aircraft_link[3] = AircraftCommRegister(&huart6, 4);
 
+    /* DT7 调试遥控: UART5(剩余唯一空闲串口), 100k 8E2 DBUS */
+    airport_rc = RemoteControlInit(&huart5);
+
     airport_sub            = SubRegister("airport_cmd", sizeof(Airport_Ctrl_Cmd_s));
     airport_pub            = PubRegister("airport_feed", sizeof(Airport_Upload_Data_s));
     airport_motor_cmd_pub  = PubRegister("airport_motor_cmd", sizeof(Airport_Motor_Cmd_s));
@@ -502,33 +627,56 @@ void AirportCmdTask(void)
 
     SubGetMessage(airport_sub, &airport_cmd_recv);
 
+    /* 0) 遥控模式判定(离线默认自动) + 模式切换处理 */
+    uint8_t control_mode = AirportReadControlMode();
+    AirportSetControlMode(control_mode, now_ms);
+
     /* 1) 飞机回包 -> 决策状态 */
     AirportPollAircraft();
 
-    /* 2) 裁判感知 + 停机开关 + 电机动作 */
-    AirportDispatchUpdate(now_ms);
+    /* 2) 停机开关 + 飞机状态 */
     PadSwitchScan();
-    AirportUpdateLandingSwitches(now_ms);
-    AirportMotorTick(now_ms);
     AirportUpdateDroneStates();
     AirportUpdateCharging(now_ms);
 
-    /* 3) 决策: 自动派单 / 停止 */
-    if (airport_cmd_recv.work_mode == AIRPORT_MODE_STOP)
-        AirportCancelUnlaunched();
+    if (control_mode == AIRPORT_CTRL_AUTO)
+    {
+        /* 3) 裁判感知 + 落地拉回 + 电机动作 */
+        AirportDispatchUpdate(now_ms);
+        AirportUpdateLandingSwitches(now_ms);
+        AirportMotorTick(now_ms);
+
+        /* 4) 决策: 自动派单 / 停止 */
+        if (airport_cmd_recv.work_mode == AIRPORT_MODE_STOP)
+            AirportCancelUnlaunched();
+        else
+            AirportPlanMissions();
+
+        /* 5) 任务下发/确认/推出 */
+        AirportDriveMissions(now_ms);
+    }
     else
-        AirportPlanMissions();
+    {
+        /* 遥控/无力: 同步落地开关状态但不触发自动拉回 */
+        for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
+            pad_landed_prev[pad] = PadSwitchIsActive(airport_pad_switch[2 * pad]);
 
-    /* 4) 任务下发/确认/推出 */
-    AirportDriveMissions(now_ms);
+        if (control_mode == AIRPORT_CTRL_MANUAL && airport_rc != NULL)
+            AirportManualDrive(now_ms);
+        else
+            airport_manual_last_ms = now_ms;
+    }
 
-    /* 5) 给电机 app 下发命令 */
-    airport_motor_cmd.stop = (airport_cmd_recv.work_mode == AIRPORT_MODE_STOP) ? 1 : 0;
+    /* 6) 给电机 app 下发命令 */
+    airport_motor_cmd.stop = (control_mode == AIRPORT_CTRL_SAFE) ||
+                             (control_mode == AIRPORT_CTRL_AUTO &&
+                              airport_cmd_recv.work_mode == AIRPORT_MODE_STOP);
+    airport_motor_cmd.disable = (control_mode == AIRPORT_CTRL_SAFE) ? 1u : 0u;
     for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
         airport_motor_cmd.target_deg[i] = airport_target_degree[i];
     PubPushMessage(airport_motor_cmd_pub, &airport_motor_cmd);
 
-    /* 6) 读电机反馈 -> 组装对外反馈 */
+    /* 7) 读电机反馈 -> 组装对外反馈 */
     SubGetMessage(airport_motor_feed_sub, &airport_motor_feed);
     AirportFillFeedback();
     PubPushMessage(airport_pub, &airport_feedback_data);

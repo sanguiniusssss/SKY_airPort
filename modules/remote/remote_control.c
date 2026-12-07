@@ -24,6 +24,7 @@
 
 static uint32_t cnt;
 static double bias_time;
+static volatile uint32_t rc_last_rx_tick; // 最近一次收到完整帧的时刻(ms)
 
 // 遥控器数据
 static RC_ctrl_t rc_ctrl[2];     //[0]:当前数据TEMP,[1]:上一次的数据LAST.用于按键持续按下和切换的判断
@@ -237,6 +238,11 @@ static void RemoteControlRxCallback()
 {
     bias_time = DWT_GetDeltaT64(&cnt);
     DaemonReload(rc_daemon_instance);           // 先喂狗
+#ifdef USE_DT7
+    if (rc_usart_instance->last_recv_len < REMOTE_CONTROL_FRAME_SIZE)
+        return;                                 // 短帧(噪声/分片)不解析, 避免遥控数据被污染
+#endif
+    rc_last_rx_tick = HAL_GetTick();
     sbus_to_rc(rc_usart_instance->recv_buff);   // 进行协议解析
 }
 
@@ -246,6 +252,7 @@ static void RemoteControlRxCallback()
  */
 static void RCLostCallback(void *id)
 {
+    rc_last_rx_tick = 0;
     memset(rc_ctrl, 0, sizeof(rc_ctrl)); // 清空遥控器数据 // 安全措施,暂时注释,记得加回来
     USARTServiceInit(rc_usart_instance); // 尝试重新启动接收
     LOGWARNING("[rc] remote control lost");
@@ -274,7 +281,8 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle)
 
 uint8_t RemoteControlIsOnline()
 {
-    if (rc_init_flag)
-        return DaemonIsOnline(rc_daemon_instance);
-    return 0;
+    if (!rc_init_flag || rc_last_rx_tick == 0)
+        return 0;
+    /* 不依赖 DaemonTask(机场模式下未启动该任务), 直接按帧间隔判离线 */
+    return (uint32_t)(HAL_GetTick() - rc_last_rx_tick) <= 100u;
 }

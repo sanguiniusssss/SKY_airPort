@@ -21,7 +21,8 @@ extern "C" {
 /* 电机命令(调度 app -> 本 app) */
 typedef struct
 {
-    uint8_t stop;                          // 1: 停止所有电机
+    uint8_t stop;                          // 1: 停止 STEP 输出(仍锁轴)
+    uint8_t disable;                       // 1: 无力保护(EN 断电, 无保持力矩)
     float   target_deg[AIRPORT_MOTOR_CNT]; // 各电机目标角(度)
 } Airport_Motor_Cmd_s;
 

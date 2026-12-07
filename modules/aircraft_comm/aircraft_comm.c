@@ -7,8 +7,6 @@
 
 #include <string.h>
 
-#include "cmsis_os.h"
-
 #define AIRCRAFT_LINK_TIMEOUT_MS 3000u//链路判离线的时间阈值
 #define AIRCRAFT_RX_BUFF_SIZE    36u//链路模块自己用的收发缓冲区大小
 #define AIRCRAFT_TX_BUFF_SIZE    36u
@@ -44,71 +42,88 @@ static void rx_cb_3(void) { link_rx(&g_link_instances[3]); }
 
 static usart_module_callback rx_cb_table[AIRCRAFT_LINK_CNT] = {rx_cb_0, rx_cb_1, rx_cb_2, rx_cb_3};
 
-/* 串口接收回调的解析核心: 校验->解帧->按命令分流缓存->置"新到"标志. 由中断上下文调用, 只做轻量解析不阻塞 */
+/* 把一条已校验的消息按命令字存入对应缓存槽 */
+static void link_store(AircraftLinkInstance *link_instance, uint16_t cmd_id, uint16_t flags, float *payload)
+{
+    switch (cmd_id)
+    {
+    case AIR_CMD_DRONE_STATUS:
+        link_instance->status_message = (AircraftMessage_s){0};
+        link_instance->status_message.cmd_id = AIR_CMD_DRONE_STATUS;
+        link_instance->status_message.drone_id = link_instance->drone_id;
+        link_instance->status_message.battery_mv = (uint16_t)payload[1];
+        link_instance->status_message.mission_id = (uint16_t)payload[2];
+        link_instance->status_updated = 1;
+        break;
+    case AIR_CMD_MISSION_REPORT:
+        link_instance->report_message = (AircraftMessage_s){0};
+        link_instance->report_message.cmd_id = AIR_CMD_MISSION_REPORT;
+        link_instance->report_message.drone_id = link_instance->drone_id;
+        link_instance->report_message.mission_id = (uint16_t)payload[0];
+        link_instance->report_message.result = (uint8_t)(flags >> 8);
+        link_instance->report_updated = 1;
+        break;
+    case AIR_CMD_MISSION_ACK:
+        link_instance->mission_ack_message = (AircraftMessage_s){0};
+        link_instance->mission_ack_message.cmd_id = AIR_CMD_MISSION_ACK;
+        link_instance->mission_ack_message.drone_id = link_instance->drone_id;
+        link_instance->mission_ack_message.mission_id = (uint16_t)payload[0];
+        link_instance->mission_ack_updated = 1;
+        break;
+    default:
+        break;
+    }
+}
+
+/* 串口接收回调: 一次回调里可能有多帧, 逐帧解析并重同步; 中断上下文只做轻量处理 */
 static void link_rx(AircraftLinkInstance *link_instance)
 {
     if (link_instance == NULL || link_instance->usart == NULL)
-        return;// 非法链路(未注册/串口对象缺失)直接放弃
-
-    uint8_t *recv_buf = link_instance->usart->recv_buff;// 指向底层DMA接收缓冲区(本次数据已就绪)
-    uint16_t recv_len = link_instance->usart->last_recv_len;// 本次实际接收字节数
-    uint16_t data_len = 0;// 帧内 data 区长度(含 flags 两个字节, 不含帧头/CRC/CRC16)
-
-    /* 首轮校验: 接收长度必须至少够到 data_len 字段本身, 且帧头必须是协议魔数 A5 */
-    if (recv_len >= OFFSET_BYTE && recv_buf[0] == PROTOCOL_CMD_ID)
-        data_len = (uint16_t)recv_buf[1] | ((uint16_t)recv_buf[2] << 8); /* 含 flags 的 data 长度(小端序拼接) */
-
-    /* 四重长度/对齐校验: ① data_len>=2(至少含flags) ② 不超过最大浮点数上限(2+4*3=14B)
-     * ③ data_len-2 必须是4的倍数(float对齐) ④ 整帧实际长度必须够 data_len (+5B帧头CRC16) */
-    if (data_len < 2u || 
-        data_len > (uint16_t)(2u + 4u * AIRCRAFT_MAX_FLOATS) ||
-        ((data_len - 2u) & 3u) != 0u || 
-        recv_len < (uint16_t)(OFFSET_BYTE + data_len))
-    {
-        link_instance->stats.parse_fail_cnt++;// 非法帧: 统计失败次数后丢弃
         return;
-    }
 
-    uint16_t flags = 0;// 解帧输出的控制位域(状态/结果/应答信息存于此)
-    float payload[AIRCRAFT_MAX_FLOATS] = {0};// 解帧输出的数据区(最多3个float)
-    uint16_t cmd_id = get_protocol_info(recv_buf, &flags, (uint8_t *)payload);// CRC8/CRC16校验通过后解出命令字
-    if (cmd_id == 0)
+    uint8_t *recv_buf = link_instance->usart->recv_buff;
+    uint16_t recv_len = link_instance->usart->last_recv_len;
+    uint16_t offset = 0;
+
+    while ((uint16_t)(offset + OFFSET_BYTE) <= recv_len)
     {
-        link_instance->stats.parse_fail_cnt++;//解析失败次数: CRC校验不过/帧头错误返回0
-        return;
-    }
+        uint8_t *frame = recv_buf + offset;
 
-    link_instance->stats.rx_ok_cnt++;//解析成功次数
-    link_instance->last_rx_ms = osKernelSysTick();//记录最近一次接收时间(供在线判定使用)
-    link_instance->rx_seen = 1;//标记链路在线(首帧闩锁, 此后才有"离线"可言)
+        if (frame[0] != PROTOCOL_CMD_ID)
+        {
+            offset++;
+            continue;
+        }
 
-    switch (cmd_id)// 按命令字分流到对应消息缓存槽
-    {
-    case AIR_CMD_DRONE_STATUS:// 机->库 状态上报帧
-        link_instance->status_message = (AircraftMessage_s){0};// 整体清零缓存槽, 防上一帧残留
-        link_instance->status_message.cmd_id = AIR_CMD_DRONE_STATUS;// 打类型标签
-        link_instance->status_message.drone_id = link_instance->drone_id;// 机号由链路实例回填(无需对端携带)
-        link_instance->status_message.battery_mv = (uint16_t)payload[1];// 电池电压mV(float强转截断)
-        link_instance->status_message.mission_id = (uint16_t)payload[2];// 当前任务编号
-        link_instance->status_updated = 1;// 置"新到"标志, 通知任务侧可读取
-        break;
-    case AIR_CMD_MISSION_REPORT:// 机->库 任务结果汇报帧
-        link_instance->report_message = (AircraftMessage_s){0};// 整体清零缓存槽
-        link_instance->report_message.cmd_id = AIR_CMD_MISSION_REPORT;// 打类型标签
-        link_instance->report_message.drone_id = link_instance->drone_id;// 机号回填
-        link_instance->report_message.mission_id = (uint16_t)payload[0];// 本次任务编号
-        link_instance->report_message.result = (uint8_t)(flags >> 8);// 任务结果(取flags高字节)
-        link_instance->report_updated = 1;// 置"新到"标志
-        break;
-    case AIR_CMD_MISSION_ACK:// 机->库 指令应答帧
-        link_instance->mission_ack_message = (AircraftMessage_s){0};// 整体清零缓存槽
-        link_instance->mission_ack_message.cmd_id = AIR_CMD_MISSION_ACK;// 打类型标签
-        link_instance->mission_ack_message.drone_id = link_instance->drone_id;// 机号回填
-        link_instance->mission_ack_message.mission_id = (uint16_t)payload[0];// 应答对应的任务编号
-        link_instance->mission_ack_updated = 1;// 置"新到"标志
-        break;
-    default:// 未知命令字: 已被cmd_id==0拦截, 其余一律静默忽略
-        break;
+        uint16_t data_len = (uint16_t)frame[1] | ((uint16_t)frame[2] << 8);
+        if (data_len < 2u ||
+            data_len > (uint16_t)(2u + 4u * AIRCRAFT_MAX_FLOATS) ||
+            ((data_len - 2u) & 3u) != 0u)
+        {
+            link_instance->stats.parse_fail_cnt++;
+            offset++;
+            continue;
+        }
+
+        uint16_t frame_len = (uint16_t)(OFFSET_BYTE + data_len);
+        if ((uint16_t)(offset + frame_len) > recv_len)
+            break; /* 剩余不足一帧, 等下一次回调 */
+
+        uint16_t flags = 0;
+        float payload[AIRCRAFT_MAX_FLOATS] = {0};
+        uint16_t cmd_id = get_protocol_info(frame, &flags, (uint8_t *)payload);
+        if (cmd_id == 0)
+        {
+            link_instance->stats.parse_fail_cnt++;
+            offset++;
+            continue;
+        }
+
+        link_instance->stats.rx_ok_cnt++;
+        link_instance->last_rx_ms = HAL_GetTick();
+        link_instance->rx_seen = 1;
+        link_store(link_instance, cmd_id, flags, payload);
+        offset = (uint16_t)(offset + frame_len);
     }
 }
 
@@ -203,7 +218,7 @@ uint8_t AircraftCommIsOnline(const AircraftLinkInstance *link_instance)
 {
     if (link_instance == NULL || !link_instance->rx_seen)
         return 0;
-    return (uint32_t)(osKernelSysTick() - link_instance->last_rx_ms) <= AIRCRAFT_LINK_TIMEOUT_MS;
+    return (uint32_t)(HAL_GetTick() - link_instance->last_rx_ms) <= AIRCRAFT_LINK_TIMEOUT_MS;
 }
 
 void AircraftCommGetStats(const AircraftLinkInstance *link_instance, AircraftLinkStats_s *out_stats)

@@ -137,7 +137,7 @@ class Parser:
 class DroneSim(threading.Thread):
     def __init__(self, serial_mod, port, drone_id, args, stop_event, report_event):
         super().__init__(daemon=True)
-        self.ser = serial_mod.Serial(port, 115200, timeout=0.05)
+        self.ser = serial_mod.Serial(port, 115200, timeout=0.002)
         self.port = port
         self.drone_id = drone_id
         self.args = args
@@ -146,6 +146,7 @@ class DroneSim(threading.Thread):
         self.parser = Parser()
         self.last_mission = 0
         self.report_mission = 0
+        self.sent = 0
         self.silent_until = time.monotonic() + max(0.0, args.silent)
 
     def silent(self):
@@ -168,6 +169,7 @@ class DroneSim(threading.Thread):
             bad[-1] ^= 0xFF
             self.write(bytes(bad))
         self.write(frame)
+        self.sent += 1
         if self.args.dup:
             self.write(frame)
 
@@ -207,8 +209,10 @@ class DroneSim(threading.Thread):
                   f"floats={len(floats)}")
 
     def run(self):
-        last_status = time.monotonic() - 1.0
-        print(f"[drone {self.drone_id}] {self.port} open, state=CHARGING")
+        interval = 1.0 / max(0.1, self.args.hz)
+        start_time = time.monotonic()
+        last_status = start_time - interval
+        print(f"[drone {self.drone_id}] {self.port} open, state=CHARGING, hz={self.args.hz}")
         try:
             while not self.stop.is_set():
                 data = self.ser.read(128)
@@ -217,12 +221,16 @@ class DroneSim(threading.Thread):
                         self.handle(cmd, flags, floats)
 
                 now = time.monotonic()
+                if self.args.duration > 0 and now - start_time >= self.args.duration:
+                    self.stop.set()
+                    break
+
                 if self.report_event.is_set():
                     self.report_event.clear()
                     if not self.silent():
                         self.send_report()
 
-                if not self.silent() and now - last_status >= 1.0:
+                if not self.silent() and now - last_status >= interval:
                     last_status = now
                     self.send_status()
 
@@ -274,6 +282,8 @@ def main() -> int:
     ap.add_argument("--ids", help="comma list matching --ports, e.g. 1,2,3,4")
     ap.add_argument("--battery", type=int, default=90, help="battery percent reported in DroneStatus")
     ap.add_argument("--mv", type=int, default=12500, help="battery voltage in mV (airport uses this)")
+    ap.add_argument("--hz", type=float, default=1.0, help="DroneStatus send rate in Hz")
+    ap.add_argument("--duration", type=float, default=0.0, help="exit after N seconds (0 = wait for q)")
     ap.add_argument("--no-mission-ack", "--drop-ack", dest="no_mission_ack",
                     action="store_true", help="do not reply MissionAck")
     ap.add_argument("--reject", action="store_true", help="reply MissionAck accepted=0")
@@ -320,20 +330,24 @@ def main() -> int:
             sim.join(timeout=0.5)
         return 2
 
-    print("输入 r + Enter 发送 MissionReport；q + Enter 退出。")
-    try:
-        while not stop.is_set():
-            line = input().strip().lower()
-            if line == "q":
-                break
-            if line == "r":
-                report.set()
-    except (KeyboardInterrupt, EOFError):
-        pass
-    finally:
-        stop.set()
-        for sim in sims:
-            sim.join(timeout=1.0)
+    if args.duration > 0:
+        stop.wait()
+    else:
+        print("输入 r + Enter 发送 MissionReport；q + Enter 退出。")
+        try:
+            while not stop.is_set():
+                line = input().strip().lower()
+                if line == "q":
+                    break
+                if line == "r":
+                    report.set()
+        except (KeyboardInterrupt, EOFError):
+            pass
+    stop.set()
+    for sim in sims:
+        sim.join(timeout=1.0)
+    for sim in sims:
+        print(f"[drone {sim.drone_id}] sent={sim.sent}")
     print("bye")
     return 0
 

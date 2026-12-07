@@ -19,6 +19,7 @@
 /* 机场电机应用包含的模块与信息存储 */
 static StepMotorInstance *airport_step[AIRPORT_MOTOR_CNT];   // 4 台步进电机
 static float              airport_target_degree[AIRPORT_MOTOR_CNT];
+static uint8_t            airport_motor_disabled;            // 无力保护状态(上一周期)
 
 /* 与调度 app 交互 */
 static Publisher_t          *airport_motor_pub;
@@ -123,20 +124,39 @@ void AirportDecisionTask()
     // 1) 取电机命令(无新消息则保持上次)
     SubGetMessage(airport_motor_sub, &airport_motor_cmd);
 
-    // 2) 施加到 4 台电机(停止 或 设定目标角)
+    // 2) 施加到 4 台电机(无力保护 / 停止 / 设定目标角)
+    uint8_t disable = airport_motor_cmd.disable ? 1u : 0u;
     for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
     {
-        if (airport_motor_cmd.stop)
+        float angle = EncoderGetAngle(airport_step[i]->encoder);
+
+        if (disable)
         {
-            StepMotorStop(airport_step[i]);
-            airport_target_degree[i] = EncoderGetAngle(airport_step[i]->encoder); // 目标=当前
+            if (!airport_motor_disabled)
+            {
+                StepMotorSetRef(airport_step[i], angle); // 先清掉旧目标, 防止恢复时跳变
+                StepMotorDisable(airport_step[i]);
+            }
+            airport_target_degree[i] = angle;
         }
         else
         {
-            airport_target_degree[i] = airport_motor_cmd.target_deg[i];
-            StepMotorSetRef(airport_step[i], airport_target_degree[i]);
+            if (airport_motor_disabled)
+                StepMotorEnable(airport_step[i]); // 从无力保护恢复
+
+            if (airport_motor_cmd.stop)
+            {
+                StepMotorStop(airport_step[i]);
+                airport_target_degree[i] = angle; // 目标=当前
+            }
+            else
+            {
+                airport_target_degree[i] = airport_motor_cmd.target_deg[i];
+                StepMotorSetRef(airport_step[i], airport_target_degree[i]);
+            }
         }
     }
+    airport_motor_disabled = disable;
 
     // 3) 反馈
     for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
