@@ -34,6 +34,9 @@ GPIOInstance *GPIORegister(GPIO_Init_Config_s *GPIO_config)
             ; /* 超过实例上限(现场: 8 开关 + 4 DIR + 4 EN + 4 Z = 20) */
 
     GPIOInstance *ins = (GPIOInstance *)malloc(sizeof(GPIOInstance));
+    if (ins == NULL)
+        while (1)
+            ; /* 内存不足 */
     memset(ins, 0, sizeof(GPIOInstance));
 
     ins->GPIOx = GPIO_config->GPIOx;

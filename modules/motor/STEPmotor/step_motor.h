@@ -63,12 +63,15 @@ typedef struct
     uint16_t steps_per_rev;
 
     volatile uint8_t running;
+    volatile uint8_t paused;
+    uint8_t dir_pending;
+    uint32_t dir_since;
     int8_t  dir;
     float   target_rpm;
     Motor_Working_Type_e stop_flag;
 } StepMotorInstance;
 
-/** @brief 注册一路步进电机, 默认使能 */
+/** @brief 注册一路步进电机，首次收到有效控制命令后由应用使能 */
 StepMotorInstance *StepMotorInit(StepMotor_Init_Config_s *config);
 
 /** @brief 设定参考值(外层闭环目标: 角度环=目标角(度), 速度环=目标角速度(dps), 开环=rpm) */

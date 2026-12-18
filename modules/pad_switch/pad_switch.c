@@ -18,6 +18,7 @@ PadSwitchInstance *PadSwitchRegister(PadSwitch_Init_Config_s *init_config)
             ; /* 非法配置或超过实例上限 */
 
     PadSwitchInstance *_instance = (PadSwitchInstance *)malloc(sizeof(PadSwitchInstance));
+    if (!_instance) Error_Handler();
     memset(_instance, 0, sizeof(PadSwitchInstance));
 
     GPIO_Init_Config_s gpio_config = {

@@ -44,13 +44,16 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pin = CS1_GYRO_Pin;
   HAL_GPIO_Init(CS1_GYRO_GPIO_Port, &GPIO_InitStruct);
 
-  /* ---- 步进 DIR0..3 (PB1/PB2/PB12/PB13) 输出, 初始低 ---- */
-  HAL_GPIO_WritePin(GPIOB, DIR0_Pin | DIR1_Pin | DIR2_Pin | DIR3_Pin, GPIO_PIN_RESET);
+  /* ---- 步进 DIR0..3 输出, 初始低 (PB1/PA5/PB12/PB13; 天空星未引出 PB2) ---- */
+  HAL_GPIO_WritePin(GPIOB, DIR0_Pin | DIR2_Pin | DIR3_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(DIR1_GPIO_Port, DIR1_Pin, GPIO_PIN_RESET);
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
-  GPIO_InitStruct.Pin = DIR0_Pin | DIR1_Pin | DIR2_Pin | DIR3_Pin;
+  GPIO_InitStruct.Pin = DIR0_Pin | DIR2_Pin | DIR3_Pin;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  GPIO_InitStruct.Pin = DIR1_Pin;
+  HAL_GPIO_Init(DIR1_GPIO_Port, &GPIO_InitStruct);
 
   /* ---- 步进 EN0..3 (PE0..PE3) 输出, 初始低(D36A 高电平才使能, 默认不锁轴) ---- */
   HAL_GPIO_WritePin(GPIOE, EN0_Pin | EN1_Pin | EN2_Pin | EN3_Pin, GPIO_PIN_RESET);

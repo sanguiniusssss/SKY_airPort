@@ -6,11 +6,11 @@
  *   Update()
  *     ├─ UpdateFreshness()      每命令接收计数 → valid/STALE
  *     ├─ CopyRefereeData()      原始字段拷到 s_run
- *     ├─ UpdateAttack()         0x0204 → A → d/H
+ *     ├─ 更新攻击倍率 A          0x0204 attack_buff
  *     ├─ UpdateControl()        0x0101 bit28-31
- *     ├─ UpdateHp()             0x0003 → 重建/防御/d/H
- *     ├─ ResolveOwnership()     重建 2.5s 结算
- *     ├─ RecalcAll()            最终 d/H
+ *     ├─ UpdateHp()             0x0003 → 重建/防御
+ *     ├─ UpdateOwnershipAll()   重建 2.5s 结算(归属只在重建时变化)
+ *     ├─ RecalcAllOutposts()    统一重算 d/H(依赖 A/防御/血量, 每周期只算一次)
  *     └─ FillAnalysis()         目标选择 + 对外结果
  */
 #include "airport_dispatch.h"
@@ -33,17 +33,22 @@
 #define AIRPORT_DEFENSE_CANDIDATES   3u
 #define AIRPORT_FLOAT_EPSILON        0.001f
 
-static const float kDefenseCandidates[AIRPORT_DEFENSE_CANDIDATES] = {0.0f, 0.25f, 0.5f};
+/* 攻击增益最小值（无能量机关增益）：用于过滤小伤害 */
+#define AIRPORT_ATTACK_GAIN_MIN      1.0f
+/* 防御推断有效期: 能量机关防御增益最长 60s, 超时后清 0 重新估计 */
+#define AIRPORT_DEFENSE_TTL_MS       60000u
+
+static const float s_defense_candidates[AIRPORT_DEFENSE_CANDIDATES] = {0.0f, 0.25f, 0.5f};
 
 /* ======================= 内部状态 ======================= */
 
 typedef struct
 {
     uint16_t hp;                    // 当前血量
-    uint16_t prev_hp;               // 上一周期血量，用于判断掉血/重建
     AirportOwner_e owner;           // 前哨归属
     AirportControl_e control;       // 0x0101 己方视角控制状态
     uint32_t settle_until_ms;       // 重建归属结算截止时间
+    uint32_t defense_ms;            // 最近一次防御推断时刻
     float defense;                  // 推断防御：0 / 0.25 / 0.5
     float damage_per_hit;           // 单次撞击有效伤害 d
     uint16_t hits_remaining;        // 还需命中次数 H
@@ -81,36 +86,33 @@ static const AirportConfig_t s_config = {
 };
 
 static AirportOutpostState_t s_outposts[2]; // 0=R, 1=B
-static AirportAttackMode_e s_attack_mode;   // 当前协议固定为 ADD
 static float s_attack_multiplier;           // 攻击倍率 A = 1 + buff/100
 static AirportAnalysis_t s_analysis;        // 对外分析结果
 
-static AirportCommandState_t s_cmd[REFEREE_CMD_COUNT];
+static AirportCommandState_t s_cmd_state[REFEREE_CMD_COUNT];
 
 /* 血量是否已经用第一帧有效数据初始化，避免把开机全 0 误判为掉血 */
 static bool s_hp_seen;
 
+/* 跨局状态: 进入新一局比赛(progress==4)时重置前哨/血量/胜负门控 */
+static uint8_t s_last_progress = 0xFFu;
+static uint8_t s_last_winner;
+static uint8_t s_winner_latched;
+
 /* ======================= 小工具 ======================= */
 
 /* 浮点绝对值，避免为了一个 abs 引入 math.h */
-static float AirportAbsF(float x)
+static float AirportAbsFloat(float x)
 {
     return (x < 0.0f) ? -x : x;
 }
 
 /* 把协议控制值限制在 0~2，防止异常位值进入状态机 */
-static uint8_t AirportClampControl(uint8_t control)
-{
-    return (control > AIRPORT_CONTROL_NOT_CONTROLLED)
-               ? AIRPORT_CONTROL_NOT_CONTROLLED
-               : control;
-}
-
 /**
  * @brief 根据每条命令的接收计数刷新 ever/fresh。
  *
- * 计数在 rm_referee 的解析回调里递增；这里以 app 注入的 now_ms
- * 作为时间基准，不依赖中断里的系统时间。
+ * 计数和最近接收 tick 都在 rm_referee 的解析回调里记录；这里用
+ * app 注入的 now_ms 与真实接收 tick 比较, 避免手动/暂停期间的历史帧被误判新鲜。
  */
 static void AirportUpdateFreshness(uint32_t now_ms)
 {
@@ -118,32 +120,31 @@ static void AirportUpdateFreshness(uint32_t now_ms)
 
     for (i = 0; i < REFEREE_CMD_COUNT; ++i)
     {
-        AirportCommandState_t *cmd = &s_cmd[i];
+        AirportCommandState_t *cmd = &s_cmd_state[i];
         uint32_t seq = RefereeGetCommandCounter((RefereeCommand_e)i);
+        uint32_t tick = RefereeGetCommandTick((RefereeCommand_e)i);
 
         if (seq != cmd->last_seq)
         {
             cmd->last_seq = seq;
-            cmd->last_rx_ms = now_ms;
             cmd->ever = true;
-            cmd->fresh = true;
         }
-        else if (cmd->ever)
+        cmd->last_rx_ms = tick; /* 真实接收时刻(中断里记录), 不是发现计数变化的时刻 */
+        if (cmd->ever)
         {
-            cmd->fresh = (uint32_t)(now_ms - cmd->last_rx_ms) <=
-                         s_config.referee_stale_ms;
+            cmd->fresh = (uint32_t)(now_ms - tick) <= s_config.referee_stale_ms;
         }
     }
 }
 
 /* 0x0001/0x0003/0x0101/0x0204 是否都收到过 */
-static bool AirportAllCommandsReady(void)
+static bool AirportAllCommandsSeen(void)
 {
     uint8_t i;
 
     for (i = 0; i < REFEREE_CMD_COUNT; ++i)
     {
-        if (!s_cmd[i].ever)
+        if (!s_cmd_state[i].ever)
             return false;
     }
     return true;
@@ -156,10 +157,19 @@ static bool AirportAllCommandsFresh(void)
 
     for (i = 0; i < REFEREE_CMD_COUNT; ++i)
     {
-        if (!s_cmd[i].fresh)
+        if (!s_cmd_state[i].fresh)
             return false;
     }
     return true;
+}
+
+/* 决策所需命令(0x0001/0x0003/0x0101)是否都新鲜。
+ * 0x0204 只影响攻击倍率 A, 过期时沿用最后一次值, 不阻断派单。 */
+static bool AirportDecisionFresh(void)
+{
+    return s_cmd_state[REFEREE_CMD_GAME_STATE].fresh &&
+           s_cmd_state[REFEREE_CMD_GAME_ROBOT_HP].fresh &&
+           s_cmd_state[REFEREE_CMD_EVENT_DATA].fresh;
 }
 
 /* ======================= d/H 计算 ======================= */
@@ -175,6 +185,13 @@ static void AirportRecalcOutpost(AirportOutpostState_t *outpost)
     outpost->damage_per_hit =
         (float)s_config.base_damage * s_attack_multiplier * (1.0f - outpost->defense);
 
+    /* 配置异常(base_damage=0)时避免除零 */
+    if (outpost->damage_per_hit < AIRPORT_FLOAT_EPSILON)
+    {
+        outpost->hits_remaining = 0;
+        return;
+    }
+
     if (outpost->hp == 0)
     {
         outpost->hits_remaining = 0;
@@ -189,26 +206,10 @@ static void AirportRecalcOutpost(AirportOutpostState_t *outpost)
 }
 
 /* 重算 R/B 两个前哨 */
-static void AirportRecalcAll(void)
+static void AirportRecalcAllOutposts(void)
 {
     AirportRecalcOutpost(&s_outposts[0]);
     AirportRecalcOutpost(&s_outposts[1]);
-}
-
-/* ======================= 攻击增益 ======================= */
-
-/**
- * @brief 更新攻击倍率 A，并重算两个前哨的 d/H。
- *
- * 当前协议：attack_buff 是小于 100 的增量，50 表示 +50%。
- *   A = 1 + attack_buff / 100
- *   buff = 0 时 A = 1（无增益）
- */
-static void AirportUpdateAttack(uint16_t attack_buff)
-{
-    s_attack_mode = AIRPORT_ATTACK_MODE_ADD;
-    s_attack_multiplier = 1.0f + (float)attack_buff / 100.0f;
-    AirportRecalcAll();
 }
 
 /* ======================= 前哨初始化 ======================= */
@@ -227,9 +228,9 @@ static void AirportInitOutposts(void)
     for (i = 0; i < 2; ++i)
     {
         s_outposts[i].hp = s_config.outpost_initial_hp;
-        s_outposts[i].prev_hp = s_outposts[i].hp;
         s_outposts[i].control = AIRPORT_CONTROL_NOT_CONTROLLED;
         s_outposts[i].settle_until_ms = 0;
+        s_outposts[i].defense_ms = 0;
         s_outposts[i].defense = 0.0f;
     }
 
@@ -244,7 +245,7 @@ static void AirportInitOutposts(void)
         s_outposts[1].owner = AIRPORT_OWNER_OWN;
     }
 
-    AirportRecalcAll();
+    AirportRecalcAllOutposts();
 }
 
 /* ======================= 控制状态 ======================= */
@@ -254,7 +255,7 @@ static void AirportInitOutposts(void)
  *
  * bit28-29 = R 阵地，bit30-31 = B 阵地；
  * 0 己方完全 / 1 己方临时 / 2 己方未控制。
- * @note 本函数只更新 control；归属校正由 AirportApplyControlOwnership 处理。
+ * @note 本函数只更新 control；归属更新由 AirportUpdateOwnershipAll 处理。
  */
 static void AirportUpdateControl(const AirportRun_t *run)
 {
@@ -262,14 +263,17 @@ static void AirportUpdateControl(const AirportRun_t *run)
     uint8_t b_control;
 
     /* 0x0101 还没到时保持初始控制态，避免把 0 当成“己方完全控制” */
-    if (!s_cmd[REFEREE_CMD_EVENT_DATA].ever)
+    if (!s_cmd_state[REFEREE_CMD_EVENT_DATA].ever)
         return;
 
     r_control = (uint8_t)((run->event_data >> AIRPORT_R_CONTROL_SHIFT) & AIRPORT_CONTROL_MASK);
     b_control = (uint8_t)((run->event_data >> AIRPORT_B_CONTROL_SHIFT) & AIRPORT_CONTROL_MASK);
 
-    s_outposts[0].control = (AirportControl_e)AirportClampControl(r_control);
-    s_outposts[1].control = (AirportControl_e)AirportClampControl(b_control);
+    /* 保留值 3 语义未定义: 保持上次的控制态, 不猜成“未控制” */
+    if (r_control <= AIRPORT_CONTROL_NOT_CONTROLLED)
+        s_outposts[0].control = (AirportControl_e)r_control;
+    if (b_control <= AIRPORT_CONTROL_NOT_CONTROLLED)
+        s_outposts[1].control = (AirportControl_e)b_control;
 }
 
 /* ======================= 防御反推 ======================= */
@@ -277,68 +281,46 @@ static void AirportUpdateControl(const AirportRun_t *run)
 /**
  * @brief 用血量差反推对方前哨防御。
  *
- * ΔHP = base_damage × A × (1 - defense) × n，n 必须接近正整数。
- * 候选 0/25%/50%：只有一个候选取它，多个候选取最大（保守），
- * 没有候选保持上次估计。
- * @note 其他兵种造成的掉血也会进入这里，后续应由 app 提供归因标志。
+ * ΔHP = base_damage × A × (1 - defense)，按“一次掉血 = 单发命中”处理：
+ * 两次伤害事件之间极少出现同时撞击，多发合帧的掉血匹配不上单发伤害时忽略。
+ * 只处理大于“最小攻击增益(1.0) × 最大防御增益(50%)”单发伤害的掉血，
+ * 避免 17mm 小弹丸等其他小伤害污染估计；匹配不到候选时保持上次估计。
+ * @note 机场只能从 0x0003 的血量差观察伤害：0x0206 伤害事件发给受击方，
+ *       不适用于空中系统/机场，无法区分伤害来源，故依赖单发匹配与门槛过滤。
  */
-static void AirportEstimateDefense(AirportOutpostState_t *outpost, uint16_t delta_hp)
+static uint8_t AirportEstimateDefense(AirportOutpostState_t *outpost, uint16_t delta_hp)
 {
-    float best_defense = -1.0f;
-    bool found = false;
     uint8_t i;
+
+    /* 单发最小可能伤害 = 200 × 1.0 × (1 − 50%) = 100，≤ 该值的掉血不参与反推 */
+    if ((float)delta_hp <= (float)s_config.base_damage * AIRPORT_ATTACK_GAIN_MIN *
+                               (1.0f - s_defense_candidates[AIRPORT_DEFENSE_CANDIDATES - 1u]))
+        return 0;
 
     for (i = 0; i < AIRPORT_DEFENSE_CANDIDATES; ++i)
     {
-        float defense = kDefenseCandidates[i];
-        float damage = (float)s_config.base_damage * s_attack_multiplier * (1.0f - defense);
-        float hits;
-        float nearest_hits;
-
-        hits = (float)delta_hp / damage;
-        nearest_hits = (float)(int32_t)(hits + 0.5f);
-
-        if (hits >= 0.5f && AirportAbsF(hits - nearest_hits) < AIRPORT_FLOAT_EPSILON)
+        float damage = (float)s_config.base_damage * s_attack_multiplier *
+                       (1.0f - s_defense_candidates[i]);
+        if (AirportAbsFloat((float)delta_hp - damage) < AIRPORT_FLOAT_EPSILON)
         {
-            if (!found || defense > best_defense)
-                best_defense = defense;
-            found = true;
+            outpost->defense = s_defense_candidates[i];
+            return 1;
         }
     }
-
-    if (found)
-        outpost->defense = best_defense;
-
-    AirportRecalcOutpost(outpost);
+    return 0;
 }
 
 /* ======================= 血量/重建 ======================= */
 
 /**
- * @brief 前哨被击毁后重建：归属先置 UNKNOWN，等 settle_ms 后结算。
- *
- * 结算使用截止时的最新控制状态，而不是重建瞬间的控制值；
- * 这样 1Hz 控制状态跟上后仍能正确判断。
- */
-static void AirportHandleRebuild(AirportOutpostState_t *outpost, uint32_t now_ms)
-{
-    outpost->owner = AIRPORT_OWNER_UNKNOWN;
-    outpost->settle_until_ms = now_ms + s_config.settle_ms;
-}
-
-/* 前哨被击毁：归属置 NONE，等待重建 */
-static void AirportHandleDestroyed(AirportOutpostState_t *outpost)
-{
-    outpost->owner = AIRPORT_OWNER_NONE;
-}
-
-/**
  * @brief 更新单个前哨的血量，并处理重建/掉血/击毁。
  *
- * - 血量上升：重建；
+ * - 血量从 0 回升(或回升到重建血量)：重建，归属置 UNKNOWN，等 settle_ms 后结算
+ *   (结算用截止时的最新控制状态，而不是重建瞬间的控制值)；
+ *   其他小幅上升视为裁判数据纠正，不触发归属结算；
  * - 血量下降：防御反推；
- * - 血量归零：归属 NONE；
- * - 最后重算 d/H。
+ * - 血量归零：归属 NONE，等待重建；
+ * - d/H 在本周期末尾由 AirportRecalcAllOutposts 统一重算。
  */
 static void AirportUpdateSingleOutpostHp(uint8_t pos,
                                          uint16_t new_hp,
@@ -346,23 +328,53 @@ static void AirportUpdateSingleOutpostHp(uint8_t pos,
 {
     AirportOutpostState_t *outpost = &s_outposts[pos];
     uint16_t old_hp = outpost->hp;
+    uint8_t enter_rebuild = 0;
+
+    /* 防御推断有效期: 能量机关增益最长 60s, 超时清 0 重新估计 */
+    if (outpost->defense > 0.0f &&
+        (uint32_t)(now_ms - outpost->defense_ms) > AIRPORT_DEFENSE_TTL_MS)
+    {
+        outpost->defense = 0.0f;
+        outpost->defense_ms = now_ms;
+    }
 
     if (new_hp > old_hp)
     {
-        AirportHandleRebuild(outpost, now_ms);
+        /* 从 0 回升=确认重建; 未看到归零帧时, 只有回到重建血量才认,
+         * 其余小幅上升当作裁判数据纠正, 不让归属进入结算 */
+        if (old_hp == 0 || new_hp == s_config.outpost_rebuild_hp)
+            enter_rebuild = 1;
     }
     else if (new_hp < old_hp)
     {
-        AirportEstimateDefense(outpost, (uint16_t)(old_hp - new_hp));
+        /* 漏掉归零帧的边界: 600→500 且控制状态暗示归属换边, 也按重建处理 */
+        if (new_hp == s_config.outpost_rebuild_hp &&
+            old_hp > s_config.outpost_rebuild_hp &&
+            ((outpost->control == AIRPORT_CONTROL_OWN_FULL &&
+              outpost->owner != AIRPORT_OWNER_OWN) ||
+             (outpost->control == AIRPORT_CONTROL_NOT_CONTROLLED &&
+              outpost->owner != AIRPORT_OWNER_ENEMY)))
+        {
+            enter_rebuild = 1;
+        }
+        else if (AirportEstimateDefense(outpost, (uint16_t)(old_hp - new_hp)))
+        {
+            outpost->defense_ms = now_ms;
+        }
+    }
+
+    if (enter_rebuild)
+    {
+        outpost->owner = AIRPORT_OWNER_UNKNOWN;
+        outpost->settle_until_ms = now_ms + s_config.settle_ms;
+        outpost->defense = 0.0f; /* 新归属方的防御未知, 清 0 重新估计 */
+        outpost->defense_ms = now_ms;
     }
 
     outpost->hp = new_hp;
-    outpost->prev_hp = old_hp;
 
     if (new_hp == 0)
-        AirportHandleDestroyed(outpost);
-
-    AirportRecalcOutpost(outpost);
+        outpost->owner = AIRPORT_OWNER_NONE;
 }
 
 /**
@@ -385,12 +397,8 @@ static void AirportUpdateHp(const AirportRun_t *run)
         s_outposts[1].hp = run->outpost_b_hp;
 
         for (i = 0; i < 2; ++i)
-        {
-            s_outposts[i].prev_hp = s_outposts[i].hp;
             if (s_outposts[i].hp == 0)
-                AirportHandleDestroyed(&s_outposts[i]);
-            AirportRecalcOutpost(&s_outposts[i]);
-        }
+                s_outposts[i].owner = AIRPORT_OWNER_NONE;
         return;
     }
 
@@ -398,17 +406,20 @@ static void AirportUpdateHp(const AirportRun_t *run)
     AirportUpdateSingleOutpostHp(1, run->outpost_b_hp, run->now_ms);
 }
 
-/* ======================= 归属结算 ======================= */
+/* ======================= 归属更新 ======================= */
 
 /**
- * @brief 重建归属结算。
+ * @brief 更新单个前哨归属：只处理“击毁→重建”后的归属结算。
  *
- * 等 settle_ms 后使用“截止时最新”的控制状态：
+ * 规则依据(2027 规则 5.6.1 / 表 5-21)：前哨站归属只在“阵地由一方完全控制、
+ * 经击毁前哨站转为另一方完全控制”时变化——前哨站重建为另一方拥有的前哨站
+ * (500 HP)。临时控制不改变归属；control 本身由 0x0101 每周期更新，与归属无关。
+ *
+ * 重建结算(owner == UNKNOWN)：等 settle_ms 后使用“截止时最新”的控制状态，
  *   0 → 己方；2 → 敌方；1 → 临时控制竞态，保持 UNKNOWN 继续等待。
- *
- * 不在重建瞬间冻结控制值，避免 1Hz 控制状态尚未跟上时判错。
+ *   不在重建瞬间冻结控制值，避免 1Hz 控制状态尚未跟上时判错。
  */
-static void AirportResolveOutpostOwnership(AirportOutpostState_t *outpost, uint32_t now_ms)
+static void AirportUpdateOutpostOwner(AirportOutpostState_t *outpost, uint32_t now_ms)
 {
     if (outpost->hp == 0)
     {
@@ -423,7 +434,7 @@ static void AirportResolveOutpostOwnership(AirportOutpostState_t *outpost, uint3
         return;
 
     /* 控制状态过期时不用旧值结算，等 0x0101 新帧 */
-    if (!s_cmd[REFEREE_CMD_EVENT_DATA].fresh)
+    if (!s_cmd_state[REFEREE_CMD_EVENT_DATA].fresh)
         return;
 
     switch (outpost->control)
@@ -441,54 +452,11 @@ static void AirportResolveOutpostOwnership(AirportOutpostState_t *outpost, uint3
     }
 }
 
-/* 对 R/B 两个前哨执行重建结算 */
-static void AirportResolveOwnership(uint32_t now_ms)
+/* 对 R/B 两个前哨更新归属 */
+static void AirportUpdateOwnershipAll(uint32_t now_ms)
 {
-    AirportResolveOutpostOwnership(&s_outposts[0], now_ms);
-    AirportResolveOutpostOwnership(&s_outposts[1], now_ms);
-}
-
-/**
- * @brief 正常期用控制状态校正归属。
- *
- * 0x0101 己方视角：
- *   c==0 己方完全控制 → 归属我方；
- *   c==1 己方临时控制 → 归属敌方（打掉即可完成翻转）；
- *   c==2 己方未控制   → 保持记忆归属，不能推断为敌方。
- *
- * 只在比赛进行中、非重建结算期（owner != UNKNOWN）生效；
- * 控制状态过期时不动，避免旧数据把归属翻错。
- */
-static void AirportApplyControlOwnership(AirportOutpostState_t *outpost)
-{
-    if (s_run.game_progress != 4)
-        return;
-    if (outpost->hp == 0)
-        return;
-    if (outpost->owner == AIRPORT_OWNER_UNKNOWN)
-        return;
-    if (!s_cmd[REFEREE_CMD_EVENT_DATA].fresh)
-        return;
-
-    switch (outpost->control)
-    {
-    case AIRPORT_CONTROL_OWN_FULL:
-        outpost->owner = AIRPORT_OWNER_OWN;
-        break;
-    case AIRPORT_CONTROL_OWN_TEMP:
-        outpost->owner = AIRPORT_OWNER_ENEMY;
-        break;
-    case AIRPORT_CONTROL_NOT_CONTROLLED:
-    default:
-        /* 保持记忆归属；敌方完全/临时控制无法从单帧区分 */
-        break;
-    }
-}
-
-static void AirportApplyControlOwnershipAll(void)
-{
-    AirportApplyControlOwnership(&s_outposts[0]);
-    AirportApplyControlOwnership(&s_outposts[1]);
+    AirportUpdateOutpostOwner(&s_outposts[0], now_ms);
+    AirportUpdateOutpostOwner(&s_outposts[1], now_ms);
 }
 
 /* ======================= 目标选择 ======================= */
@@ -503,9 +471,10 @@ static uint8_t AirportOwnSide(void)
  * @brief 目标是否合法。
  *
  * 必须同时满足：
- *   - 前哨归属敌方；
- *   - 前哨存活；
- *   - 己方没有完全控制该阵地（完全控制时打掉不会转移控制权）。
+ *   - 前哨站归属敌方（规则 5.6.1：前哨站会随“击毁→重建”换到另一方阵地上，
+ *     所以目标按归属选，不能按场地侧固定）；
+ *   - 前哨站存活；
+ *   - 己方没有完全控制该阵地（已完全控制时击毁前哨站不再改变控制）。
  */
 static bool AirportTargetLegal(uint8_t pos)
 {
@@ -520,9 +489,10 @@ static bool AirportTargetLegal(uint8_t pos)
  * @brief 选择目标：group → H 小 → 己方一侧优先。
  *
  * 合法目标只可能是：
- *   - 己方临时控制（group 0，打掉完成翻转）
- *   - 己方未控制 + 敌方（group 1，打掉剥夺基地防御）
- * 所以 group 只需判断 control 是否为 OWN_TEMP。
+ *   - 己方临时控制（group 0，击毁前哨站即转为己方完全控制，表 5-21 第 4 行）
+ *   - 己方未控制 + 敌方（group 1，击毁可把对方完全控制降为临时控制，第 3 行）
+ * 敌方前哨站可能位于任一方的阵地上（5.6.1 击毁后重建为另一方拥有的前哨站），
+ * 己方一侧优先意味着优先夺回自己阵地、恢复基地 100% 防御增益。
  *
  * @return 0=R, 1=B, -1=无合法目标
  */
@@ -536,8 +506,8 @@ static int AirportChooseTarget(void)
     uint8_t i;
 
     /* 血量和控制位必须都新鲜，否则初始 owner/control 可能误导目标选择 */
-    if (!s_cmd[REFEREE_CMD_GAME_ROBOT_HP].fresh ||
-        !s_cmd[REFEREE_CMD_EVENT_DATA].fresh)
+    if (!s_cmd_state[REFEREE_CMD_GAME_ROBOT_HP].fresh ||
+        !s_cmd_state[REFEREE_CMD_EVENT_DATA].fresh)
         return -1;
 
     for (i = 0; i < 2; ++i)
@@ -570,34 +540,21 @@ static int AirportChooseTarget(void)
 
 /* ======================= 时间门控 ======================= */
 
-/* 最晚发射时刻：总时长 - 单架次耗时 - 返航余量 */
-static uint32_t AirportLatestLaunchS(void)
-{
-    if (s_config.sortie_max_s + s_config.return_margin_s >= s_config.match_duration_s)
-        return 0;
-
-    return s_config.match_duration_s -
-           s_config.sortie_max_s -
-           s_config.return_margin_s;
-}
-
-/* 比赛已经进行的时间（秒） */
-static uint32_t AirportElapsedS(const AirportRun_t *run)
-{
-    return s_config.match_duration_s - run->stage_remain_time;
-}
-
 /**
  * @brief 当前是否允许派单。
  *
- * 条件：比赛中 + 剩余时间 >= 返航余量 + 未超过最晚发射时刻。
+ * 条件：比赛进行中(未分胜负) + 剩余时间还够一个完整架次外加返航余量.
+ * (等价于原“已用时间 <= 总时长-架次-余量”, 直接比较剩余时间省去中间量)
  */
 static bool AirportCanAttackNow(const AirportRun_t *run)
 {
-    if (run->game_progress != 4)
+    if (run->game_progress != 4 || s_winner_latched)
+        return false;
+    if (run->stage_remain_time > s_config.match_duration_s)
         return false;
 
-    return AirportElapsedS(run) <= AirportLatestLaunchS();
+    return (uint32_t)run->stage_remain_time >=
+           (uint32_t)s_config.sortie_max_s + s_config.return_margin_s;
 }
 
 /* ======================= 分析结果 ======================= */
@@ -616,10 +573,10 @@ static void AirportFillAnalysis(void)
     int target;
     uint8_t i;
 
-    s_analysis.data_ready = AirportAllCommandsReady();
+    s_analysis.data_ready = AirportAllCommandsSeen();
     s_analysis.data_fresh = AirportAllCommandsFresh();
 
-    s_analysis.attack_mode = s_attack_mode;
+    s_analysis.attack_mode = AIRPORT_ATTACK_MODE_ADD; /* 当前协议只有 ADD 口径 */
     s_analysis.attack_multiplier = s_attack_multiplier;
 
     for (i = 0; i < 2; ++i)
@@ -647,7 +604,8 @@ static void AirportFillAnalysis(void)
         s_analysis.damage_per_hit = 0.0f;
     }
 
-    s_analysis.can_attack_now = s_analysis.data_fresh &&
+    /* 决策只看 0x0001/0x0003/0x0101 的新鲜度; 0x0204 过期沿用旧 A, 不阻断派单 */
+    s_analysis.can_attack_now = AirportDecisionFresh() &&
                                 s_hp_seen &&
                                 AirportCanAttackNow(&s_run);
 }
@@ -661,6 +619,10 @@ static void AirportFillAnalysis(void)
  */
 static void AirportCopyRefereeData(void)
 {
+    /* 裁判数据在中断里更新; 短暂关中断取一致快照, 避免混用两帧字段 */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
     s_run.game_progress        = s_referee_info->GameState.game_progress;
     s_run.stage_remain_time    = s_referee_info->GameState.stage_remain_time;
     s_run.winner               = s_referee_info->GameResult.winner;
@@ -695,6 +657,9 @@ static void AirportCopyRefereeData(void)
     s_run.attack_buff          = s_referee_info->BuffMusk.attack_buff;
 
     s_run.my_robot_id          = s_referee_info->GameRobotState.robot_id;
+
+    if (!primask)
+        __enable_irq();
 }
 
 /* ======================= 公共接口 ======================= */
@@ -713,16 +678,28 @@ void AirportDispatchInit(void)
 
     memset(&s_run, 0, sizeof(s_run));
     memset(&s_analysis, 0, sizeof(s_analysis));
-    memset(s_cmd, 0, sizeof(s_cmd));
+    memset(s_cmd_state, 0, sizeof(s_cmd_state));
 
     /* 以当前计数为基线：Init 之后的新帧才计为 ever/fresh */
     for (i = 0; i < REFEREE_CMD_COUNT; ++i)
-        s_cmd[i].last_seq = RefereeGetCommandCounter((RefereeCommand_e)i);
+        s_cmd_state[i].last_seq = RefereeGetCommandCounter((RefereeCommand_e)i);
 
     s_hp_seen = false;
-    s_attack_mode = AIRPORT_ATTACK_MODE_ADD;
     s_attack_multiplier = 1.0f;
+    s_last_progress = 0xFFu;
+    s_last_winner = 0;
+    s_winner_latched = 0;
 
+    AirportInitOutposts();
+}
+
+/* 新一局开始: 重置前哨/血量/胜负锁存(跨局不重启也正确) */
+static void AirportResetRound(void)
+{
+    memset(&s_analysis, 0, sizeof(s_analysis));
+    s_hp_seen = false;
+    s_attack_multiplier = 1.0f;
+    s_winner_latched = 0;
     AirportInitOutposts();
 }
 
@@ -737,9 +714,8 @@ void AirportDispatchInit(void)
  *   4. 更新控制状态；
  *   5. 更新血量/重建/防御；
  *   6. 结算重建归属；
- *   7. 正常期按控制状态校正归属；
- *   8. 最终重算 d/H；
- *   9. 选择目标并填 analysis。
+ *   7. 统一重算 d/H；
+ *   8. 选择目标并填 analysis。
  */
 void AirportDispatchUpdate(uint32_t now_ms)
 {
@@ -747,12 +723,32 @@ void AirportDispatchUpdate(uint32_t now_ms)
     AirportUpdateFreshness(now_ms);
     AirportCopyRefereeData();
 
-    AirportUpdateAttack(s_run.attack_buff);
+    /* 进入新一局(progress 切到 4): 重置前哨/血量/胜负锁存 */
+    if (s_run.game_progress != s_last_progress)
+    {
+        if (s_run.game_progress == 4)
+            AirportResetRound();
+        s_last_progress = s_run.game_progress;
+    }
+
+    /* 胜负锁存: 本局比赛中 winner 从 0 变为非 0 才阻止派单(避免跨局残留) */
+    if (s_run.game_progress != 4)
+        s_winner_latched = 0;
+    else if (s_run.winner != 0 && s_run.winner != s_last_winner)
+        s_winner_latched = 1;
+    s_last_winner = s_run.winner;
+
+    /* 0x0204: attack_buff 是增量百分比(50 = +50%), A = 1 + buff/100;
+     * 0x0204 过期时按无增益 A=1.0 保守计算, 防止旧高倍率低估 H */
+    if (s_cmd_state[REFEREE_CMD_BUFF_MUSK].fresh)
+        s_attack_multiplier = 1.0f + (float)s_run.attack_buff / 100.0f;
+    else
+        s_attack_multiplier = 1.0f;
+
     AirportUpdateControl(&s_run);
     AirportUpdateHp(&s_run);
-    AirportResolveOwnership(s_run.now_ms);
-    AirportApplyControlOwnershipAll();
-    AirportRecalcAll();
+    AirportUpdateOwnershipAll(s_run.now_ms);
+    AirportRecalcAllOutposts();
     AirportFillAnalysis();
 }
 

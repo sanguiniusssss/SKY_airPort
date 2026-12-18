@@ -304,7 +304,7 @@ void DMMotorTask(void const *argument)
             memcpy(motor->motor_can_instace->tx_buff, &motor_send_mailbox_Vel, 4);
             CANTransmit(motor->motor_can_instace, 1);
             break;
-            case DJI_MODE:
+        case DJI_MODE: {
             float pid_measure, pid_ref ,pid_out;
  // 如果需要使用motor_controller，确保正确初始化
             pid_ref = set2;
@@ -373,6 +373,7 @@ void DMMotorTask(void const *argument)
 
 
              break;
+        }
         default:
             while (1)
                 LOGERROR("[dm_motor] undefined control mode!");

@@ -1,3 +1,4 @@
+#include "main.h"
 #include "daemon.h"
 #include "bsp_dwt.h" // 后续通过定时器来计时?
 #include "stdlib.h"
@@ -10,7 +11,9 @@ static uint8_t idx; // 用于记录当前的daemon instance数量,配合回调�
 
 DaemonInstance *DaemonRegister(Daemon_Init_Config_s *config)
 {
+    if (idx >= DAEMON_MX_CNT) Error_Handler();
     DaemonInstance *instance = (DaemonInstance *)malloc(sizeof(DaemonInstance));
+    if (!instance) Error_Handler();
     memset(instance, 0, sizeof(DaemonInstance));
 
     instance->owner_id = config->owner_id;

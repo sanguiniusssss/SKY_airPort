@@ -1428,7 +1428,15 @@ HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *huart, const uint8_t
 
     /* Enable the UART transmit DMA stream */
     tmp = (const uint32_t *)&pData;
-    HAL_DMA_Start_IT(huart->hdmatx, *(const uint32_t *)tmp, (uint32_t)&huart->Instance->DR, Size);
+    HAL_StatusTypeDef dma_status = HAL_DMA_Start_IT(huart->hdmatx, *(const uint32_t *)tmp, (uint32_t)&huart->Instance->DR, Size);
+    if (dma_status != HAL_OK)
+    {
+      huart->TxXferCount = 0U;
+      huart->ErrorCode |= HAL_UART_ERROR_DMA;
+      huart->gState = HAL_UART_STATE_READY;
+      __HAL_UNLOCK(huart);
+      return dma_status;
+    }
 
     /* Clear the TC flag in the SR register by writing 0 to it */
     __HAL_UART_CLEAR_FLAG(huart, UART_FLAG_TC);

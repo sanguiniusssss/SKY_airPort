@@ -104,7 +104,7 @@ int main(void)
   /* 机场项目: 停用 CAN/SPI1/SPI2/DAC/I2C，腾出引脚给编码器与步进 */
   // MX_CAN1_Init();
   // MX_CAN2_Init();
-  // MX_SPI1_Init();   /* 腾 PB3/PB4 给编码器2/3 */
+  // MX_SPI1_Init();   /* 腾 PB4/PB5 给编码器2 (PB3 天空星未引出) */
   // MX_SPI2_Init();   /* 腾 PB13/PB14/PB15 给 DIR3/Z1/Z2 */
   // MX_I2C2_Init();   /* 腾 DMA1_S2 给 UART4_RX */
   // MX_I2C3_Init();

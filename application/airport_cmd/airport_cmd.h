@@ -37,6 +37,8 @@ typedef struct
     float   motor_angle_deg[AIRPORT_MOTOR_CNT];
     float   motor_target_deg[AIRPORT_MOTOR_CNT];
     uint8_t wave;
+    uint8_t motor_fault_mask;
+    uint8_t motion_blocked;
 } Airport_Upload_Data_s;
 
 /* 任务单(对应决策规范 6.4) */
@@ -66,17 +68,19 @@ typedef struct
     volatile AirportDroneState_e state;
     uint8_t  battery_pct;
     uint16_t battery_mv;
+    uint8_t  battery_valid;     /* 本次对接后是否收到过新电压(返航后需重新确认) */
+    uint32_t last_rx_ms;        /* 最近一次收到飞机整包的时刻(0=未收到) */
 
     uint32_t charge_reached_ms; /* 首次达到可飞电压的时刻(0=未达到) */
-    uint8_t  mission_pending;   /* 已派单, 等待 MissionAck */
-    uint8_t  mission_acked;     /* 飞机已确认收到任务 */
-    uint32_t assign_start_ms;   /* 首次下发任务的时刻(用于超时) */
-    uint32_t last_assign_ms;    /* 最近一次重发任务的时刻 */
+    uint32_t launched_ms;       /* 推出完成(起飞)时刻, 用于飞行超时判断(0=未起飞) */
+    uint8_t  last_result;       /* 飞机回传的上一任务结果(AircraftMissionResult_e) */
+    uint8_t  result_cleared;    /* 下发新任务后已观察到飞机的 result=0 */
     uint8_t  push_started;      /* 推出电机已启动 */
-    uint32_t last_push_cmd_ms;  /* 最近一次重发 PushOutCmd 的时刻 */
+    uint32_t last_push_cmd_ms;  /* 最近一次重发 任务/放行 的时刻 */
 
     uint16_t mission_id;
     uint16_t sortie_id;
+    uint16_t reported_mission_id; /* 飞机最近一次回传的任务号(防重启后复号) */
     MissionAssign_t mission;
 } AirportDrone_t;
 

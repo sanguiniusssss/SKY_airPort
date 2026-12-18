@@ -40,13 +40,16 @@ EncoderInstance *EncoderRegister(Encoder_Init_Config_s *init_config)
             ; /* 非法配置或超过实例上限 */
 
     EncoderInstance *_instance = (EncoderInstance *)malloc(sizeof(EncoderInstance));
+    if (_instance == NULL)
+        while (1)
+            ; /* 内存不足 */
     memset(_instance, 0, sizeof(EncoderInstance));
     _instance->cfg = *init_config;
     if (_instance->cfg.counts_per_rev == 0) _instance->cfg.counts_per_rev = 4096;
     if (_instance->cfg.sign == 0) _instance->cfg.sign = 1;
 
     /* 启动 QEI 计数(timer 需已在 CubeMX 配为 Encoder Mode) */
-    HAL_TIM_Encoder_Start(_instance->cfg.htim, TIM_CHANNEL_ALL);
+    if (HAL_TIM_Encoder_Start(_instance->cfg.htim, TIM_CHANNEL_ALL) != HAL_OK) Error_Handler();
     _instance->last_hw    = (uint16_t)__HAL_TIM_GET_COUNTER(_instance->cfg.htim);
     _instance->count      = 0;
     _instance->z_count    = 0;

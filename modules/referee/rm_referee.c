@@ -20,6 +20,14 @@ static referee_info_t referee_info;
 
 /* 每成功解析一帧关键命令加 1，供上层做单命令 STALE 判断 */
 static volatile uint32_t s_cmd_counter[REFEREE_CMD_COUNT];
+static volatile uint32_t s_cmd_tick[REFEREE_CMD_COUNT]; /* 该命令最近一次收到时的 HAL tick */
+static volatile uint32_t s_last_rx_tick;                 /* 最近收到任意裁判帧的 tick */
+static volatile uint8_t  s_ever_rx;
+
+/* 跨回调半包缓存: BSP 每次回调后清 recv_buff, 尾部字节需在回调内保存 */
+#define RE_RX_STAGE_SIZE 1024u
+static uint8_t  s_rx_stage[RE_RX_STAGE_SIZE];
+static uint16_t s_rx_stage_len;
 
 /**
  * @brief 解析一段已通过帧头/CRC 校验的数据段。
@@ -39,6 +47,7 @@ static void JudgeParseCommand(uint16_t cmd_id, uint8_t *data, uint16_t data_leng
         {
             memcpy(&referee_info.GameState, data, LEN_game_state);
             s_cmd_counter[REFEREE_CMD_GAME_STATE]++;
+            s_cmd_tick[REFEREE_CMD_GAME_STATE] = HAL_GetTick();
         }
         break;
     case ID_game_result:
@@ -50,6 +59,7 @@ static void JudgeParseCommand(uint16_t cmd_id, uint8_t *data, uint16_t data_leng
         {
             memcpy(&referee_info.GameRobotHP, data, LEN_game_robot_HP);
             s_cmd_counter[REFEREE_CMD_GAME_ROBOT_HP]++;
+            s_cmd_tick[REFEREE_CMD_GAME_ROBOT_HP] = HAL_GetTick();
         }
         break;
     case ID_event_data:
@@ -57,6 +67,7 @@ static void JudgeParseCommand(uint16_t cmd_id, uint8_t *data, uint16_t data_leng
         {
             memcpy(&referee_info.EventData, data, LEN_event_data);
             s_cmd_counter[REFEREE_CMD_EVENT_DATA]++;
+            s_cmd_tick[REFEREE_CMD_EVENT_DATA] = HAL_GetTick();
         }
         break;
     case ID_referee_warning:
@@ -84,6 +95,7 @@ static void JudgeParseCommand(uint16_t cmd_id, uint8_t *data, uint16_t data_leng
         {
             memcpy(&referee_info.BuffMusk, data, LEN_buff_musk);
             s_cmd_counter[REFEREE_CMD_BUFF_MUSK]++;
+            s_cmd_tick[REFEREE_CMD_BUFF_MUSK] = HAL_GetTick();
         }
         break;
     case ID_robot_hurt:
@@ -196,12 +208,12 @@ static void JudgeParseCommand(uint16_t cmd_id, uint8_t *data, uint16_t data_leng
  * @note  支持一次 IDLE 收到多帧，也支持帧头错位后的重新同步。
  *        data_length 必须按小端 u16 解析，0x0310 可达 300 字节。
  */
-static void JudgeReadData(uint8_t *buff, uint16_t len)
+static uint16_t JudgeReadData(uint8_t *buff, uint16_t len)
 {
     uint16_t offset = 0;
 
     if (buff == NULL)
-        return;
+        return 0;
 
     while ((uint16_t)(len - offset) >= (LEN_HEADER + LEN_CMDID + LEN_TAIL))
     {
@@ -222,11 +234,16 @@ static void JudgeReadData(uint8_t *buff, uint16_t len)
         /* data_length 为小端 u16；旧代码只读低字节，长帧会错 */
         data_length = (uint16_t)frame[DATA_LENGTH] |
                       ((uint16_t)frame[DATA_LENGTH + 1] << 8);
+        if (data_length > RE_RX_STAGE_SIZE - LEN_HEADER - LEN_CMDID - LEN_TAIL)
+        {
+            offset++;
+            continue;
+        }
         frame_len = (uint16_t)(LEN_HEADER + LEN_CMDID + data_length + LEN_TAIL);
 
         /* 半包（一般不会出现在 IDLE 接收中），等待下一次接收 */
         if (frame_len > remain)
-            return;
+            break;
 
         /* 帧尾 CRC16 错误：向后滑动一字节 */
         if (Verify_CRC16_Check_Sum(frame, frame_len) == FALSE)
@@ -235,6 +252,9 @@ static void JudgeReadData(uint8_t *buff, uint16_t len)
             continue;
         }
 
+        DaemonReload(referee_daemon);
+        s_last_rx_tick = HAL_GetTick();
+        s_ever_rx = 1;
         memcpy(&referee_info.FrameHeader, frame, LEN_HEADER);
         cmd_id = (uint16_t)frame[CMD_ID_Offset] |
                  ((uint16_t)frame[CMD_ID_Offset + 1] << 8);
@@ -243,14 +263,28 @@ static void JudgeReadData(uint8_t *buff, uint16_t len)
         /* 跳到下一帧 */
         offset = (uint16_t)(offset + frame_len);
     }
+
+    return (uint16_t)(len - offset);
 }
 
-/* 串口 IDLE/DMA 接收回调：按实际接收长度解析，并喂 daemon */
+/* 串口 IDLE/DMA 接收回调：把本次数据拼到缓存尾部流式解析, 残留半包留到下次 */
 static void RefereeRxCallback()
 {
-    DaemonReload(referee_daemon);
-    JudgeReadData(referee_usart_instance->recv_buff,
-                  referee_usart_instance->last_recv_len);
+    uint16_t n = referee_usart_instance->last_recv_len;
+    uint16_t total, left;
+
+    if (n > RE_RX_BUFFER_SIZE)
+        n = RE_RX_BUFFER_SIZE;
+    if ((uint32_t)s_rx_stage_len + n > RE_RX_STAGE_SIZE)
+        s_rx_stage_len = 0; /* 溢出保护: 丢弃旧残留 */
+
+    memcpy(s_rx_stage + s_rx_stage_len, referee_usart_instance->recv_buff, n);
+    total = (uint16_t)(s_rx_stage_len + n);
+    left = JudgeReadData(s_rx_stage, total);
+
+    if (left > 0 && left < total)
+        memmove(s_rx_stage, s_rx_stage + (total - left), left);
+    s_rx_stage_len = left;
 }
 
 /* daemon 超时：重新启动串口接收，恢复掉线后的数据流 */
@@ -293,15 +327,26 @@ referee_info_t *RefereeInit(UART_HandleTypeDef *referee_usart_handle)
  */
 bool RefereeIsOnline(void)
 {
-    if (referee_daemon == NULL)
+    if (!s_ever_rx)
         return false;
-    return DaemonIsOnline(referee_daemon) != 0;
+    /* 不依赖 DaemonTask(机场模式未启动): 按最近一帧时间判离线 */
+    return (uint32_t)(HAL_GetTick() - s_last_rx_tick) <= 1000u;
 }
 
 /* 读取关键命令接收计数；越界返回 0 */
 uint32_t RefereeGetCommandCounter(RefereeCommand_e cmd)
 {
+    if ((uint8_t)cmd >= REFEREE_CMD_COUNT)
+        return 0;
     return s_cmd_counter[cmd];
+}
+
+/* 读取关键命令最近一次收到时的 HAL tick；越界返回 0 */
+uint32_t RefereeGetCommandTick(RefereeCommand_e cmd)
+{
+    if ((uint8_t)cmd >= REFEREE_CMD_COUNT)
+        return 0;
+    return s_cmd_tick[cmd];
 }
 
 /**

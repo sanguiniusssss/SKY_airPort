@@ -10,7 +10,8 @@
 #include "tim.h"
 
 /* USER CODE BEGIN 0 */
-/* 编码器 QEI: TIM1(PE9/PE11) TIM2(PA15/PB3) TIM3(PB4/PB5) TIM4(PD12/PD13)
+/* 编码器 QEI: TIM1(PE9/PE11) TIM2(PA15/PA1) TIM3(PB4/PB5) TIM4(PD12/PD13)
+ *   (TIM2_CH2 的 PB3 在天空星未引出, 改用另一复用脚 PA1, 见规格书引脚定义)
  * 步进 STEP : TIM8_CH3(PC8) TIM9_CH2(PE6) TIM10_CH1(PB8) TIM11_CH1(PB9)
  *   注意: PA5 是 TIM8_CH1N(互补通道), 不能当主通道 CH1 用; PE6 是 TIM9_CH2 不是 CH1.
  *         TIM8_CH1/CH2 在 PC6/PC7, 与 USART6 冲突, 故改用 CH3.
@@ -72,7 +73,7 @@ static void TIM_StepPwmConfig(TIM_HandleTypeDef *h, TIM_TypeDef *inst, uint32_t 
   h->Init.Period = 65535;
   h->Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   h->Init.RepetitionCounter = 0;
-  h->Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  h->Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
   if (HAL_TIM_Base_Init(h) != HAL_OK)
   {
     Error_Handler();
@@ -88,9 +89,13 @@ static void TIM_StepPwmConfig(TIM_HandleTypeDef *h, TIM_TypeDef *inst, uint32_t 
   }
   sM.MasterOutputTrigger = TIM_TRGO_RESET;
   sM.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(h, &sM) != HAL_OK)
+  /* TIM9/10/11 不是主模式定时器, 不调用主同步配置 */
+  if (inst == TIM8)
   {
-    Error_Handler();
+    if (HAL_TIMEx_MasterConfigSynchronization(h, &sM) != HAL_OK)
+    {
+      Error_Handler();
+    }
   }
   sO.OCMode = TIM_OCMODE_PWM1;
   sO.Pulse = 0;
@@ -132,15 +137,10 @@ void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *tim_baseHandle)
   {
     __HAL_RCC_TIM2_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-    /* PA15=CH1 */
-    g.Pin = GPIO_PIN_15;
+    /* PA15=CH1, PA1=CH2 (PB3 天空星未引出) */
+    g.Pin = GPIO_PIN_15 | GPIO_PIN_1;
     g.Alternate = GPIO_AF1_TIM2;
     HAL_GPIO_Init(GPIOA, &g);
-    /* PB3=CH2 */
-    g.Pin = GPIO_PIN_3;
-    g.Alternate = GPIO_AF1_TIM2;
-    HAL_GPIO_Init(GPIOB, &g);
   }
   else if (tim_baseHandle->Instance == TIM3)
   {

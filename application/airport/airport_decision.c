@@ -14,12 +14,12 @@
 
 #define AIRPORT_ENCODER_CPR 4096      // 编码器每圈计数(1024线×4)
 #define AIRPORT_MAX_RPM     120.0f    // 电机速度/输出限幅
-#define AIRPORT_POS_TOL_DEG 0.5f      // 到位容差(度)
+#define AIRPORT_SETTLE_SAMPLES 3u
 
 /* 机场电机应用包含的模块与信息存储 */
 static StepMotorInstance *airport_step[AIRPORT_MOTOR_CNT];   // 4 台步进电机
 static float              airport_target_degree[AIRPORT_MOTOR_CNT];
-static uint8_t            airport_motor_disabled;            // 无力保护状态(上一周期)
+static uint8_t            airport_motor_disabled = 1;            // 无力保护状态(上一周期)
 
 /* 与调度 app 交互 */
 static Publisher_t          *airport_motor_pub;
@@ -111,61 +111,70 @@ static Airport_Motor_Feed_s  airport_motor_feed;  // 发布的反馈
     step_config.encoder_config.z_pin = Z3_Pin;
     airport_step[3] = StepMotorInit(&step_config);
 
-    airport_target_degree[0] = airport_target_degree[1] = airport_target_degree[2] = airport_target_degree[3] = 0.0f;
-    
+    /* 上电对齐实测角度: 避免第一个控制周期把机构拉向编码器 0 位 */
+    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+    {
+        float angle = EncoderGetAngle(airport_step[i]->encoder);
+        airport_target_degree[i] = angle;
+        airport_motor_feed.angle_deg[i] = angle;
+        airport_motor_feed.at_target[i] = 0;
+        StepMotorSetRef(airport_step[i], angle);
+    }
+
     // 订阅电机命令 / 发布电机反馈
     airport_motor_sub = SubRegister("airport_motor_cmd", sizeof(Airport_Motor_Cmd_s));
     airport_motor_pub = PubRegister("airport_motor_feed", sizeof(Airport_Motor_Feed_s));
+
+    /* 发布一次初始反馈, 供调度 app 首个周期对齐目标角 */
+    PubPushMessage(airport_motor_pub, &airport_motor_feed);
 }
 
 /* 电机控制核心任务: 取命令 -> SetRef -> 发反馈 */
-void AirportDecisionTask()
+void AirportDecisionTask(void)
 {
-    // 1) 取电机命令(无新消息则保持上次)
-    SubGetMessage(airport_motor_sub, &airport_motor_cmd);
+    static uint8_t settled[AIRPORT_MOTOR_CNT];
+    if (!SubGetMessage(airport_motor_sub, &airport_motor_cmd))
+        airport_motor_cmd.stop = 1;
 
-    // 2) 施加到 4 台电机(无力保护 / 停止 / 设定目标角)
-    uint8_t disable = airport_motor_cmd.disable ? 1u : 0u;
-    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+    uint8_t disable = airport_motor_cmd.disable;
+    /* 只保护四轴命令提交，不在临界区取消息或采样。 */
+    taskENTER_CRITICAL();
+    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; ++i)
     {
-        float angle = EncoderGetAngle(airport_step[i]->encoder);
-
+        StepMotorInstance *step = airport_step[i];
+        float target = airport_motor_cmd.target_deg[i];
+        if (disable || airport_motor_cmd.stop || (airport_motor_cmd.fault_mask & (1u << i)) ||
+            target != airport_target_degree[i])
+            settled[i] = 0;
+        airport_target_degree[i] = target;
         if (disable)
         {
             if (!airport_motor_disabled)
-            {
-                StepMotorSetRef(airport_step[i], angle); // 先清掉旧目标, 防止恢复时跳变
-                StepMotorDisable(airport_step[i]);
-            }
-            airport_target_degree[i] = angle;
+                StepMotorDisable(step);
+            continue;
         }
+        if (airport_motor_disabled)
+            StepMotorEnable(step);
+        if (airport_motor_cmd.stop || (airport_motor_cmd.fault_mask & (1u << i)))
+            StepMotorStop(step);
         else
-        {
-            if (airport_motor_disabled)
-                StepMotorEnable(airport_step[i]); // 从无力保护恢复
-
-            if (airport_motor_cmd.stop)
-            {
-                StepMotorStop(airport_step[i]);
-                airport_target_degree[i] = angle; // 目标=当前
-            }
-            else
-            {
-                airport_target_degree[i] = airport_motor_cmd.target_deg[i];
-                StepMotorSetRef(airport_step[i], airport_target_degree[i]);
-            }
-        }
+            StepMotorSetRef(step, target);
     }
     airport_motor_disabled = disable;
+    taskEXIT_CRITICAL();
 
-    // 3) 反馈
-    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
+    for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; ++i)
     {
         float angle = EncoderGetAngle(airport_step[i]->encoder);
+        /* 连续三次在容差内且相邻采样变化不超过约一个编码器计数。 */
+        if (disable || airport_motor_cmd.stop || (airport_motor_cmd.fault_mask & (1u << i)) ||
+            fabsf(airport_target_degree[i] - angle) > AIRPORT_POS_TOL_DEG ||
+            fabsf(airport_motor_feed.angle_deg[i] - angle) > 360.0f / AIRPORT_ENCODER_CPR)
+            settled[i] = 0;
+        else if (settled[i] < AIRPORT_SETTLE_SAMPLES)
+            ++settled[i];
         airport_motor_feed.angle_deg[i] = angle;
-        airport_motor_feed.at_target[i] =(fabsf(airport_target_degree[i] - angle) <= AIRPORT_POS_TOL_DEG) ? 1 : 0;
+        airport_motor_feed.at_target[i] = settled[i] >= AIRPORT_SETTLE_SAMPLES;
     }
     PubPushMessage(airport_motor_pub, &airport_motor_feed);
-
-    // 电机 PID 闭环由 MotorControlTask 的 StepMotorControl() 执行(见 motor_task.c)
 }

@@ -7,13 +7,18 @@ CRC8  = SHT75 table, init 0x00, poly 0x31, covers the first 3 bytes.
 CRC16 = Modbus (poly 0xA001, init 0xFFFF), covers everything except the last 2 bytes.
 No seq / ACK / retry.
 
-Message mapping:
-  0x01 DroneStatus    drone->airport: flags=(state<<8)|drone_id, float[battery_pct, battery_mv, mission_id]
-  0x02 MissionReport  drone->airport: flags=(result<<8)|hits_done, float[mission_id, abort_reason, battery_end_pct]
-  0x03 MissionAck     drone->airport: flags=(accepted<<8)|reason, float[mission_id]
-  0x81 MissionAssign  airport->drone: flags=(drone_id<<8)|(hit_count<<4)|(target_part<<1)|target_pos,
-                                      float[mission_id]
-  0x82 PushOutCmd     airport->drone: flags=will_push_out, float[mission_id]
+One unified packet is used in both directions, always carrying every field:
+  cmd = 0x10, flags = 0
+  float[0] drone_id      aircraft number 1..4
+  float[1] mission_id    mission id (0 = none)
+  float[2] battery_mv    battery voltage in mV (drone->airport; airport sends 0)
+  float[3] result        0 = unfinished, 1 = done          (drone->airport)
+  float[4] target_pos    0 = R, 1 = B                     (airport->drone)
+  float[5] target_part   0 = top, 1 = middle, 2 = bottom  (airport->drone)
+  float[6] hit_count     required hits                    (airport->drone)
+
+The drone only communicates while docked. It sends the packet periodically;
+only battery_mv changes in real time, the other fields hold their value.
 
 Examples:
   python tools/aircraft_sim.py --self-test
@@ -29,15 +34,8 @@ import time
 
 SOF = 0xA5
 OFFSET = 8          # A5 | len(2) | CRC8 | cmd(2) | flags(2)
-MAX_FLOATS = 3
 
-CMD_STATUS = 0x01
-CMD_REPORT = 0x02
-CMD_MISSION_ACK = 0x03
-CMD_ASSIGN = 0x81
-CMD_PUSH = 0x82
-
-DRONE_CHARGING = 2
+CMD_STATE = 0x10
 RESULT_DONE = 1
 
 
@@ -144,8 +142,14 @@ class DroneSim(threading.Thread):
         self.stop = stop_event
         self.report_event = report_event
         self.parser = Parser()
-        self.last_mission = 0
-        self.report_mission = 0
+
+        # 保持值的字段: 只有电压会实时变化
+        self.mission_id = 0
+        self.result = 0
+        self.target_pos = 0
+        self.target_part = 0
+        self.hit_count = 0
+
         self.sent = 0
         self.silent_until = time.monotonic() + max(0.0, args.silent)
 
@@ -159,11 +163,16 @@ class DroneSim(threading.Thread):
             print(f"[drone {self.drone_id}] serial write failed: {exc}")
             self.stop.set()
 
-    def send_status(self):
-        flags = (DRONE_CHARGING << 8) | self.drone_id
-        frame = encode(CMD_STATUS, flags,
-                       [max(0, min(100, self.args.battery)), float(self.args.mv),
-                        float(self.last_mission)])
+    def send_state(self):
+        frame = encode(CMD_STATE, 0, [
+            float(self.drone_id),
+            float(self.mission_id),
+            float(self.args.mv),
+            float(self.result),
+            float(self.target_pos),
+            float(self.target_part),
+            float(self.hit_count),
+        ])
         if self.args.crc_error:
             bad = bytearray(frame)
             bad[-1] ^= 0xFF
@@ -173,46 +182,42 @@ class DroneSim(threading.Thread):
         if self.args.dup:
             self.write(frame)
 
-    def send_mission_ack(self, mission_id):
-        if self.args.no_mission_ack or self.silent():
-            return
-        accepted = 0 if self.args.reject else 1
-        reason = 2 if self.args.reject else 0  # 2 = LOW_BATTERY (test-only reject)
-        flags = (accepted << 8) | reason
-        self.write(encode(CMD_MISSION_ACK, flags, [float(mission_id)]))
-
-    def send_report(self):
-        self.report_mission = (self.report_mission + 1) & 0xFFFF or 1
-        flags = (RESULT_DONE << 8) | 1
-        self.write(encode(CMD_REPORT, flags,
-                          [float(self.report_mission), 0.0, float(self.args.battery)]))
-
     def handle(self, cmd, flags, floats):
-        if cmd == CMD_ASSIGN and floats:
-            mission = int(floats[0])
-            self.last_mission = mission
-            target_pos = flags & 0x01
-            target_part = (flags >> 1) & 0x03
-            hit_count = (flags >> 4) & 0x03
-            drone_id = (flags >> 8) & 0x0F
-            pos = {0: "R", 1: "B"}.get(target_pos, target_pos)
-            part = {0: "top", 1: "middle", 2: "bottom"}.get(target_part, target_part)
-            print(f"[drone {self.drone_id}] MissionAssign mission={mission} drone={drone_id} "
-                  f"target={pos} part={part} hits={hit_count}")
-            self.send_mission_ack(mission)
-        elif cmd == CMD_PUSH and floats:
-            mission = int(floats[0])
-            push = flags & 0x01
-            print(f"[drone {self.drone_id}] PushOutCmd mission={mission} push={push}")
-        else:
-            print(f"[drone {self.drone_id}] unknown cmd=0x{cmd:02X} flags=0x{flags:04X} "
-                  f"floats={len(floats)}")
+        if cmd != CMD_STATE or len(floats) < 7:
+            print(f"[drone {self.drone_id}] unknown cmd=0x{cmd:02X} floats={len(floats)}")
+            return
+
+        target_drone = int(floats[0])
+        mission = int(floats[1])
+        if target_drone not in (0, self.drone_id):
+            print(f"[drone {self.drone_id}] packet for drone {target_drone}, ignore")
+            return
+
+        if mission == 0:
+            if self.mission_id != 0:
+                print(f"[drone {self.drone_id}] mission cleared")
+            self.mission_id = 0
+            self.result = 0
+            self.target_pos = 0
+            self.target_part = 0
+            self.hit_count = 0
+        elif mission != self.mission_id:
+            self.mission_id = mission
+            self.result = 0  # 新任务: 结果清零, 其余字段取新值
+            self.target_pos = int(floats[4])
+            self.target_part = int(floats[5])
+            self.hit_count = int(floats[6])
+            pos = {0: "R", 1: "B"}.get(self.target_pos, self.target_pos)
+            part = {0: "top", 1: "middle", 2: "bottom"}.get(self.target_part, self.target_part)
+            print(f"[drone {self.drone_id}] MissionAssign mission={mission} "
+                  f"target={pos} part={part} hits={self.hit_count}")
+        # 同一个 mission 的重复下发(机场在推出期间重发)直接忽略
 
     def run(self):
         interval = 1.0 / max(0.1, self.args.hz)
         start_time = time.monotonic()
-        last_status = start_time - interval
-        print(f"[drone {self.drone_id}] {self.port} open, state=CHARGING, hz={self.args.hz}")
+        last_send = start_time - interval
+        print(f"[drone {self.drone_id}] {self.port} open, unified packet, hz={self.args.hz}")
         try:
             while not self.stop.is_set():
                 data = self.ser.read(128)
@@ -227,12 +232,13 @@ class DroneSim(threading.Thread):
 
                 if self.report_event.is_set():
                     self.report_event.clear()
-                    if not self.silent():
-                        self.send_report()
+                    if self.mission_id != 0 and not self.silent():
+                        self.result = RESULT_DONE
+                        print(f"[drone {self.drone_id}] mission {self.mission_id} done")
 
-                if not self.silent() and now - last_status >= interval:
-                    last_status = now
-                    self.send_status()
+                if not self.silent() and now - last_send >= interval:
+                    last_send = now
+                    self.send_state()
 
                 time.sleep(0.005)
         finally:
@@ -251,11 +257,13 @@ def self_test() -> int:
     check("crc8 poly 0x31", crc8(b"\x01") == 0x31)
     check("crc16 modbus 123456789", crc16(b"123456789") == 0x4B37)
 
-    frame = encode(CMD_ASSIGN, (1 << 8) | (2 << 4) | (1 << 1) | 1, [float(0x1234)])
+    frame = encode(CMD_STATE, 0, [1.0, float(0x1234), 12500.0, 1.0, 0.0, 1.0, 2.0])
     decoded = decode(frame)
-    check("encode/decode roundtrip", decoded is not None and decoded[0] == CMD_ASSIGN
-          and decoded[1] == ((1 << 8) | (2 << 4) | (1 << 1) | 1)
-          and int(decoded[2][0]) == 0x1234)
+    check("encode/decode roundtrip",
+          decoded is not None and decoded[0] == CMD_STATE and len(decoded[2]) == 7
+          and int(decoded[2][0]) == 1 and int(decoded[2][1]) == 0x1234
+          and int(decoded[2][2]) == 12500 and int(decoded[2][3]) == 1
+          and int(decoded[2][5]) == 1 and int(decoded[2][6]) == 2)
 
     parser = Parser()
     frames = parser.feed(frame + frame)
@@ -267,7 +275,7 @@ def self_test() -> int:
 
     parser = Parser()
     frames = parser.feed(bytes([0x00, 0x11, 0xA5, 0x00]) + frame)
-    check("resync after junk", len(frames) == 1 and frames[0][0] == CMD_ASSIGN)
+    check("resync after junk", len(frames) == 1 and frames[0][0] == CMD_STATE)
 
     print("self-test PASSED" if failures == 0 else f"self-test FAILED ({failures})")
     return 0 if failures == 0 else 1
@@ -280,15 +288,11 @@ def main() -> int:
     ap.add_argument("--drone-id", type=int, default=1)
     ap.add_argument("--ports", help="comma list, e.g. COM3,COM4,COM5,COM6")
     ap.add_argument("--ids", help="comma list matching --ports, e.g. 1,2,3,4")
-    ap.add_argument("--battery", type=int, default=90, help="battery percent reported in DroneStatus")
-    ap.add_argument("--mv", type=int, default=12500, help="battery voltage in mV (airport uses this)")
-    ap.add_argument("--hz", type=float, default=1.0, help="DroneStatus send rate in Hz")
-    ap.add_argument("--duration", type=float, default=0.0, help="exit after N seconds (0 = wait for q)")
-    ap.add_argument("--no-mission-ack", "--drop-ack", dest="no_mission_ack",
-                    action="store_true", help="do not reply MissionAck")
-    ap.add_argument("--reject", action="store_true", help="reply MissionAck accepted=0")
-    ap.add_argument("--dup", action="store_true", help="send each DroneStatus twice")
-    ap.add_argument("--crc-error", action="store_true", help="also send a corrupted DroneStatus")
+    ap.add_argument("--mv", type=int, default=12500, help="battery voltage in mV (airport derives percentage)")
+    ap.add_argument("--hz", type=float, default=1.0, help="unified packet send rate in Hz")
+    ap.add_argument("--duration", type=float, default=0.0, help="exit after N seconds (0 = wait for q/r)")
+    ap.add_argument("--dup", action="store_true", help="send each packet twice")
+    ap.add_argument("--crc-error", action="store_true", help="also send a corrupted packet")
     ap.add_argument("--silent", type=float, default=0.0, help="stay silent for N seconds at start")
     args = ap.parse_args()
 
@@ -333,7 +337,7 @@ def main() -> int:
     if args.duration > 0:
         stop.wait()
     else:
-        print("输入 r + Enter 发送 MissionReport；q + Enter 退出。")
+        print("输入 r + Enter 标记当前任务完成；q + Enter 退出。")
         try:
             while not stop.is_set():
                 line = input().strip().lower()

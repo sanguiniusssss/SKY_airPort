@@ -43,10 +43,11 @@ USARTInstance *USARTRegister(USART_Init_Config_s *init_config)
 
     for (uint8_t i = 0; i < idx; i++) // 检查是否已经注册过
         if (usart_instance[i]->usart_handle == init_config->usart_handle)
+        {
             if (init_config->Init_Choice == USART_ADD_CALLBACK)
             {
                 uint8_t j = 0;
-                for (;usart_instance[i]->module_callback[j] != NULL;j ++);   // 寻找到未被注册的回调函数指针数组位置
+                for (;j < USART_CALLBACK_LIMIT && usart_instance[i]->module_callback[j] != NULL;j ++);   // 寻找到未被注册的回调函数指针数组位置
                 if (j >= USART_CALLBACK_LIMIT)                                // 防止数组溢出
                     while (1)
                         LOGERROR("[bsp_usart] USART instance have too much callbacks");
@@ -60,8 +61,12 @@ USARTInstance *USARTRegister(USART_Init_Config_s *init_config)
             else
                 while (1)
                     LOGERROR("[bsp_usart] USART instance already registered!");
+        }
 
     USARTInstance *instance = (USARTInstance *)malloc(sizeof(USARTInstance));
+    if (instance == NULL)
+        while (1)
+            ; /* 内存不足 */
     memset(instance, 0, sizeof(USARTInstance));
 
     instance->usart_handle = init_config->usart_handle;
@@ -74,30 +79,25 @@ USARTInstance *USARTRegister(USART_Init_Config_s *init_config)
 }
 
 /* @todo 当前仅进行了形式上的封装,后续要进一步考虑是否将module的行为与bsp完全分离 */
-void USARTSend(USARTInstance *_instance, uint8_t *send_buf, uint16_t send_size, USART_TRANSFER_MODE mode)
+HAL_StatusTypeDef USARTSend(USARTInstance *_instance, uint8_t *send_buf, uint16_t send_size, USART_TRANSFER_MODE mode)
 {
     switch (mode)
     {
     case USART_TRANSFER_BLOCKING:
-        HAL_UART_Transmit(_instance->usart_handle, send_buf, send_size, 100);
-        break;
+        return HAL_UART_Transmit(_instance->usart_handle, send_buf, send_size, 100);
     case USART_TRANSFER_IT:
-        HAL_UART_Transmit_IT(_instance->usart_handle, send_buf, send_size);
-        break;
+        return HAL_UART_Transmit_IT(_instance->usart_handle, send_buf, send_size);
     case USART_TRANSFER_DMA:
-        HAL_UART_Transmit_DMA(_instance->usart_handle, send_buf, send_size);
-        break;
+        return HAL_UART_Transmit_DMA(_instance->usart_handle, send_buf, send_size);
     default:
-        while (1)
-            ; // illegal mode! check your code context! 检查定义instance的代码上下文,可能出现指针越界
-        break;
+        return HAL_ERROR;
     }
 }
 
 /* 串口发送时,gstate会被设为BUSY_TX */
 uint8_t USARTIsReady(USARTInstance *_instance)
 {
-    if (_instance->usart_handle->gState | HAL_UART_STATE_BUSY_TX)
+    if (_instance->usart_handle->gState != HAL_UART_STATE_READY)
         return 0;
     else
         return 1;

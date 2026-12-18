@@ -66,8 +66,8 @@ void Error_Handler(void);
 /* 步进 DIR 输出 */
 #define DIR0_Pin GPIO_PIN_1
 #define DIR0_GPIO_Port GPIOB
-#define DIR1_Pin GPIO_PIN_2
-#define DIR1_GPIO_Port GPIOB
+#define DIR1_Pin GPIO_PIN_5
+#define DIR1_GPIO_Port GPIOA
 #define DIR2_Pin GPIO_PIN_12
 #define DIR2_GPIO_Port GPIOB
 #define DIR3_Pin GPIO_PIN_13

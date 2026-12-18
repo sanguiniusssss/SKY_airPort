@@ -98,4 +98,10 @@ typedef enum
  */
 uint32_t RefereeGetCommandCounter(RefereeCommand_e cmd);
 
+/**
+ * @brief 获取某条关键命令最近一次收到时的 HAL tick(毫秒)
+ * @note  供上层按真实接收时刻判断 STALE, 手动模式/任务暂停期间也不会误判新鲜。
+ */
+uint32_t RefereeGetCommandTick(RefereeCommand_e cmd);
+
 #endif /* RM_REFEREE_H */
