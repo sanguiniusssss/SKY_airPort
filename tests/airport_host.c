@@ -36,7 +36,8 @@ const AirportConfig_t *AirportDispatchGetConfig(void) { return &config; }
 const AirportRun_t *AirportDispatchGetRun(void) { return &run; }
 void AirportDispatchUpdate(uint32_t now) { assert(now == tick); }
 void PadSwitchScan(void) {}
-uint8_t PadSwitchIsActive(PadSwitchInstance *p) { (void)p; return 0; }
+static PadSwitchInstance switches[4];
+uint8_t PadSwitchIsActive(PadSwitchInstance *p) { return p->stable_active; }
 uint8_t SubGetMessage(Subscriber_t *s, void *data) { (void)s; (void)data; return 1; }
 uint8_t PubPushMessage(Publisher_t *p, void *data) { (void)p; (void)data; return 1; }
 HAL_StatusTypeDef USARTSend(USARTInstance *s, uint8_t *b, uint16_t n, USART_TRANSFER_MODE mode)
@@ -57,6 +58,7 @@ int main(void)
     RC_ctrl_t rc = {0};
     airport_rc = &rc;
     AirportDroneInit();
+    for (int i = 0; i < 4; ++i) airport_pad_switch[i] = &switches[i];
     AirportCmdTask();
     assert(airport_control_mode == AIRPORT_CTRL_AUTO);
     online = 1;
@@ -135,10 +137,105 @@ int main(void)
     assert(!motor_state[0].busy && airport_motor_cmd.stop && d->state != AIRPORT_DRONE_FLYING);
     airport_cmd_recv.work_mode = AIRPORT_MODE_AUTO;
     AirportCmdTask();
-    pad_landed_prev[0] = pad_pulling[0] = pad_pull_pending[0] = 1;
+    analysis.has_target = false;
+    pad_docked[0] = 0;
+    d->state = AIRPORT_DRONE_FLYING;
+    d->launched_ms = tick;
+    tick += 35000;
+    switches[0].stable_active = switches[3].stable_active = 1;
+    airport_drone[3].state = AIRPORT_DRONE_LOST;
     AirportCmdTask();
-    assert(!motor_state[1].busy && !pad_pull_pending[0] && !pad_pulling[0]);
-    puts("PASS: release cancels pending pull before retry");
+    assert(pull_members[1] == 9 && motor_state[1].busy && !motor_state[2].busy);
+    assert(d->state == AIRPORT_DRONE_HAULBACK && AirportWaveOut());
+    switches[0].stable_active = switches[3].stable_active = 0;
+    receive(&link, bytes, 38);
+    airport_motor_feed.at_target[1] = 1;
+    tick += 120;
+    AirportCmdTask();
+    assert(pad_docked[0] && pad_docked[3] && d->battery_valid);
+    assert(motor_state[1].returning && !AirportCanPush(3));
+    tick += 120;
+    AirportCmdTask();
+    assert(!motor_state[1].busy && !AirportWaveOut());
+    puts("PASS: Q1+Q4 shared pull, landing before timeout, early contact, immediate return");
+
+    analysis.has_target = true;
+    AirportAssignDrone(d, 0, 1);
+    dma_error = 1;
+    AirportDriveMissions(tick);
+    assert(d->tx_waiting);
+    tick += AIRPORT_TX_TIMEOUT_MS;
+    d->last_rx_ms = tick;
+    AirportDriveMissions(tick);
+    assert(tx_fault_mask == 1 && !AirportWaveOut() && !motor_state[0].busy);
+    AirportUpdateCharging(tick);
+    assert(!d->charge_reached_ms);
+    tick += AIRPORT_TX_BACKOFF_MS;
+    d->last_rx_ms = tick;
+    AirportUpdateCharging(tick);
+    assert(!tx_fault_mask && d->charge_reached_ms == tick);
+    puts("PASS: initial TX failure releases wave and backs off");
+
+    dma_error = 0;
+    AirportAssignDrone(d, 0, 1);
+    AirportDriveMissions(tick);
+    assert(d->push_started);
+    switches[0].stable_active = switches[3].stable_active = 1;
+    pad_docked[3] = 0;
+    airport_drone[3].state = AIRPORT_DRONE_FLYING;
+    AirportCmdTask();
+    assert(!motor_state[1].busy && d->departure == DEPART_WAIT_RELEASE);
+    tick += 120;
+    AirportCmdTask();
+    assert(motor_state[0].returning && !d->launched_ms);
+    tick += 12000;
+    AirportCmdTask();
+    assert(!motor_state[0].busy && !motor_state[1].busy && !AirportCanPush(0));
+    switches[0].stable_active = 0;
+    AirportCmdTask();
+    assert(d->state == AIRPORT_DRONE_FLYING && d->launched_ms == tick);
+    assert(pull_members[1] == 8);
+    switches[0].stable_active = 1;
+    AirportCmdTask();
+    assert(d->state == AIRPORT_DRONE_HAULBACK && pull_members[1] == 8);
+    switches[3].stable_active = 0;
+    tick += 120;
+    AirportCmdTask();
+    tick += 120;
+    AirportCmdTask();
+    assert(pull_members[1] == 1);
+    switches[0].stable_active = 0;
+    tick += 120;
+    AirportCmdTask();
+    tick += 120;
+    AirportCmdTask();
+    assert(!motor_state[1].busy && pad_docked[0]);
+    puts("PASS: long takeoff press, shared interlock, late landing gets next stroke");
+
+    d->state = AIRPORT_DRONE_LOST;
+    pad_docked[0] = 0;
+    receive(&link, bytes, 38);
+    AirportCmdTask();
+    assert(pad_docked[0] && d->state == AIRPORT_DRONE_CHARGING && d->battery_valid);
+    puts("PASS: fresh physical contact recovers LOST");
+    for (int i = 0; i < 4; ++i)
+    {
+        airport_drone[i].state = AIRPORT_DRONE_FLYING;
+        pad_docked[i] = 0;
+        switches[i].stable_active = 1;
+    }
+    AirportCmdTask();
+    assert(pull_members[1] == 9 && pull_members[2] == 6);
+    assert(!AirportCanPush(1) && !AirportCanPush(3));
+    for (int i = 0; i < 4; ++i) switches[i].stable_active = 0;
+    airport_motor_feed.at_target[2] = 1;
+    tick += 120;
+    AirportCmdTask();
+    assert(motor_state[1].returning && motor_state[2].returning);
+    tick += 120;
+    AirportCmdTask();
+    for (int i = 0; i < 4; ++i) assert(pad_docked[i] && AirportCanPush(i));
+    puts("PASS: simultaneous M1/M2 recovery covers all four pads");
     airport_motor_feed.at_target[0] = 0;
     AirportMotorStart(0, 1, 1, 0, tick);
     tick += AIRPORT_MOTOR_TIMEOUT_MS;

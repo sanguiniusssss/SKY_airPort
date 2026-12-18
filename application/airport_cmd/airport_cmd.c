@@ -23,6 +23,8 @@
 #define AIRPORT_STROKE_DEG         360.0f   /* 推/拉一次 = 电机转一圈(齿条一个行程) */
 #define AIRPORT_MOTOR_TIMEOUT_MS   6000u    /* 电机动作超时 */
 #define AIRPORT_PUSHOUT_REPEAT_MS  200u     /* 任务/放行指令重发间隔 */
+#define AIRPORT_TX_TIMEOUT_MS      1000u    /* 首帧连续提交失败上限 */
+#define AIRPORT_TX_BACKOFF_MS      5000u    /* 故障链路冷却时间 */
 #define AIRPORT_READY_BATTERY_MV   12400u   /* 可派电压(3S 约 90%) */
 #define AIRPORT_FULL_BATTERY_MV    12500u   /* 满电(可打 2 次) */
 #define AIRPORT_CHARGE_SETTLE_MS   2000u    /* 达到电压后再稳定等待 */
@@ -44,7 +46,7 @@ enum
 };
 
 static AirportDrone_t     airport_drone[AIRPORT_DRONE_CNT];
-static PadSwitchInstance *airport_pad_switch[PAD_SWITCH_CNT];
+static PadSwitchInstance *airport_pad_switch[AIRPORT_DRONE_CNT];
 static float              airport_target_degree[AIRPORT_MOTOR_CNT];
 static AircraftLinkInstance *aircraft_link[AIRPORT_DRONE_CNT];
 
@@ -88,26 +90,16 @@ typedef struct
 } AirportMotorState_t;
 
 static AirportMotorState_t motor_state[AIRPORT_MOTOR_CNT];
-static uint8_t pad_landed_prev[AIRPORT_DRONE_CNT];
-static uint8_t pad_pull_pending[AIRPORT_DRONE_CNT];
-static uint8_t pad_pulling[AIRPORT_DRONE_CNT];        /* 拉回动作进行中(含等待干涉) */
-static uint8_t pad_docked[AIRPORT_DRONE_CNT];         /* 已完成拉回, 在机库内: 才通信/充电 */
-static uint8_t pad_ignore_landing[AIRPORT_DRONE_CNT]; /* 推出经过开关期间忽略"降落" */
-static uint32_t pad_ignore_since_ms[AIRPORT_DRONE_CNT];
+static uint8_t pad_docked[AIRPORT_DRONE_CNT];
+static uint8_t pull_members[AIRPORT_MOTOR_CNT]; /* 行程开始时已降落的象限位图 */
+static uint8_t tx_fault_mask;
 
 /* Q1/Q2 用 m0 推出, Q3/Q4 用 m3 推出; Q1/Q4 用 m1 拉回, Q2/Q3 用 m2 拉回 */
 static uint8_t AirportPushMotor(uint8_t pad) { return (pad < 2u) ? 0u : 3u; }
 static uint8_t AirportPullMotor(uint8_t pad) { return (pad == 0u || pad == 3u) ? 1u : 2u; }
 static int8_t  AirportPushDir(uint8_t pad) { return (pad == 0u || pad == 3u) ? 1 : -1; }
 static int8_t  AirportPullDir(uint8_t motor) { return (motor == 1u) ? -1 : 1; }
-
-/* 拉回 pad 会同时影响的两象限中, 是否包含 other_pad */
-static uint8_t AirportPullAffects(uint8_t pad, uint8_t other_pad)
-{
-    if (AirportPullMotor(pad) == 1u)
-        return (other_pad == 0u || other_pad == 3u);
-    return (other_pad == 1u || other_pad == 2u);
-}
+static uint8_t AirportPadLanded(uint8_t pad) { return PadSwitchIsActive(airport_pad_switch[pad]); }
 
 static void AirportMotorStart(uint8_t motor, int8_t dir, uint8_t is_push, uint8_t pad, uint32_t now_ms)
 {
@@ -122,56 +114,48 @@ static void AirportMotorStart(uint8_t motor, int8_t dir, uint8_t is_push, uint8_
     motor_state[motor].start_ms = start_ms;
 
     if (is_push)
-    {
-        /* 推出途中飞机经过开关, 直到开关再次弹开都不算降落 */
-        pad_ignore_landing[pad] = 1;
-        pad_ignore_since_ms[pad] = start_ms;
-    }
+        airport_drone[pad].departure = DEPART_WAIT_PRESS;
 }
 
 static uint8_t AirportCanPush(uint8_t pad)
 {
     uint8_t motor = AirportPushMotor(pad);
-
-    if (motor_state[motor].busy || motor_state[motor].fault)
+    uint8_t pull = AirportPullMotor(pad);
+    if (motor_state[motor].busy || motor_state[motor].fault || motor_state[pull].busy ||
+        AirportPadLanded(pad))
         return 0;
-
-    /* 拉回电机正在动, 且本次推出的象限被该拉回覆盖 -> 等拉回完成
-     * (与拉回等待推出对称, 避免共享机构同时动作) */
-    for (uint8_t m = 0; m < AIRPORT_MOTOR_CNT; m++)
-    {
-        if (motor_state[m].busy && !motor_state[m].is_push &&
-            AirportPullAffects(motor_state[m].pad, pad))
+    /* 回收尚未抢到轴也要预约该侧，不能让新推出插队。 */
+    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; ++i)
+        if (AirportPullMotor(i) == pull && airport_drone[i].state == AIRPORT_DRONE_HAULBACK)
             return 0;
-    }
-
     return 1;
 }
 
-static void AirportRequestPull(uint8_t pad, uint32_t now_ms)
+static void AirportRequestPull(uint8_t motor, uint32_t now_ms)
 {
-    uint8_t pull_motor = AirportPullMotor(pad);
-    pad_pulling[pad] = 1;
-
-    /* 推出电机正在动, 且它推出的象限落在本次拉回覆盖范围内 -> 等推出完成 */
-    for (uint8_t m = 0; m < AIRPORT_MOTOR_CNT; m++)
+    if (motor_state[motor].busy || motor_state[motor].fault)
+        return;
+    uint8_t mask = 0;
+    uint8_t first = 0;
+    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; ++i)
     {
-        if (motor_state[m].busy && motor_state[m].is_push &&
-            AirportPullAffects(pad, motor_state[m].pad))
-        {
-            pad_pull_pending[pad] = 1;
+        if (AirportPullMotor(i) != motor)
+            continue;
+        AirportMotorState_t *push = &motor_state[AirportPushMotor(i)];
+        /* 推杆回零之前、飞机尚压在起飞区时，都不能拉回这一侧。 */
+        if ((push->busy && push->pad == i) || airport_drone[i].departure != DEPART_IDLE)
             return;
+        if (airport_drone[i].state == AIRPORT_DRONE_HAULBACK && AirportPadLanded(i))
+        {
+            first = i;
+            mask |= (uint8_t)(1u << i);
         }
     }
-
-    if (motor_state[pull_motor].busy || motor_state[pull_motor].fault)
+    if (mask)
     {
-        pad_pull_pending[pad] = 1;
-        return;
+        pull_members[motor] = mask;
+        AirportMotorStart(motor, AirportPullDir(motor), 0, first, now_ms);
     }
-
-    AirportMotorStart(pull_motor, AirportPullDir(pull_motor), 0, pad, now_ms);
-    pad_pull_pending[pad] = 0;
 }
 
 static void AirportMotorTick(uint32_t now_ms)
@@ -205,26 +189,26 @@ static void AirportMotorTick(uint32_t now_ms)
             continue;
         }
 
-        /* 推/拉行程完成: 先更新飞机状态, 再命令电机回 0 点 */
         if (motor_state[m].is_push)
         {
-            /* 飞机已被推出机库; 随后经过开关的触发不算降落 */
-            airport_drone[pad].state = AIRPORT_DRONE_FLYING;
-            airport_drone[pad].push_started = 0;
-            airport_drone[pad].last_push_cmd_ms = 0;
-            airport_drone[pad].launched_ms = now_ms ? now_ms : 1;
-            airport_drone[pad].battery_valid = 0; /* 返航后需重新收到电压才能充电/ready */
-            airport_drone[pad].last_rx_ms = 0;
+            AirportDrone_t *d = &airport_drone[pad];
+            d->stroke_done = 1;
+            d->battery_valid = 0;
+            d->last_rx_ms = 0;
             pad_docked[pad] = 0;
         }
         else
         {
-            /* 拉回到位 -> 飞机入库, 此后才通信/充电(此时开关已弹开);
-             * 要求本次对接收到新整包后才算电压有效 */
-            pad_pulling[pad] = 0;
-            pad_docked[pad] = 1;
-            airport_drone[pad].battery_valid = 0;
-            airport_drone[pad].last_rx_ms = 0;
+            /* 一次拉回覆盖启动时已落地的全部飞机。不覆盖行程中先到的触点回包。 */
+            for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; ++i)
+                if ((pull_members[m] & (1u << i)) && !pad_docked[i])
+                {
+                    pad_docked[i] = 1;
+                    airport_drone[i].state = AIRPORT_DRONE_CHARGING;
+                    airport_drone[i].battery_valid = 0;
+                    airport_drone[i].last_rx_ms = 0;
+                }
+            pull_members[m] = 0;
         }
 
         airport_target_degree[m] = motor_state[m].home_deg; /* 返回 0 点 */
@@ -234,62 +218,36 @@ static void AirportMotorTick(uint32_t now_ms)
 
 }
 
-/* 每个停机位左右两个微动开关, 任一触发都视为经过(落地/推出) */
-static uint8_t AirportPadLanded(uint8_t pad)
-{
-    return (uint8_t)(PadSwitchIsActive(airport_pad_switch[2u * pad]) ||
-                     PadSwitchIsActive(airport_pad_switch[2u * pad + 1u]));
-}
-
-/* 微动开关是瞬时经过信号:
- *   降落触发(上升沿) -> 拉回; 拉回后开关弹开(下降沿), 飞机入库
- *   推出时飞机再次经过 -> 上升沿(忽略), 起飞后弹开 -> 下降沿, 恢复降落检测
- */
+/* 一个开关复用起降：推出期间的首次压下、释放只用于起飞确认。 */
 static void AirportUpdateLandingSwitches(uint32_t now_ms)
 {
-    for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
+    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; ++i)
     {
-        uint8_t landed = AirportPadLanded(pad);
-
-        if (landed && !pad_landed_prev[pad])
+        AirportDrone_t *d = &airport_drone[i];
+        uint8_t pressed = AirportPadLanded(i);
+        if (d->departure != DEPART_IDLE)
         {
-            if (pad_ignore_landing[pad])
-            {
-                /* 推出过程中经过开关, 不是降落 */
-            }
-            else if (!pad_docked[pad] && !pad_pulling[pad])
-            {
-                AirportRequestPull(pad, now_ms);
-            }
+            if (pressed)
+                d->departure = DEPART_WAIT_RELEASE;
+            if (d->departure == DEPART_WAIT_RELEASE && !pressed)
+                d->departure = DEPART_RELEASED;
+            if (!d->stroke_done || d->departure != DEPART_RELEASED)
+                continue;
+            d->departure = DEPART_IDLE;
+            d->push_started = 0;
+            d->state = AIRPORT_DRONE_FLYING;
+            d->launched_ms = now_ms ? now_ms : 1;
         }
-        else if (!landed && pad_landed_prev[pad])
+        if (pressed && !pad_docked[i] &&
+            (d->state == AIRPORT_DRONE_FLYING || d->state == AIRPORT_DRONE_LOST))
         {
-            /* 开关弹开: 拉回后入库, 或推出后飞机离开 */
-            pad_ignore_landing[pad] = 0;
-            /* 等待拉回期间开关已弹开(飞机可能滑走), 取消挂起的拉回 */
-            if (pad_pull_pending[pad])
-            {
-                pad_pull_pending[pad] = 0;
-                pad_pulling[pad] = 0;
-            }
+            d->state = AIRPORT_DRONE_HAULBACK;
+            d->launched_ms = 0;
         }
-
-        /* 推出后若开关始终未触发, 超时恢复降落检测;
-         * 同时清 prev 使仍压在开关上的飞机会在下一周期补出上升沿 */
-        if (pad_ignore_landing[pad] &&
-            (uint32_t)(now_ms - pad_ignore_since_ms[pad]) > 10000u)
-        {
-            pad_ignore_landing[pad] = 0;
-            pad_landed_prev[pad] = 0;
-            continue;
-        }
-
-        pad_landed_prev[pad] = landed;
     }
-    /* 先消费本周期的释放边沿，再重试共享轴上的等待请求。 */
-    for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
-        if (pad_pull_pending[pad])
-            AirportRequestPull(pad, now_ms);
+    /* 先采集全部象限，再按轴启动，避免同周期的第二架漏记。 */
+    AirportRequestPull(1, now_ms);
+    AirportRequestPull(2, now_ms);
 }
 
 /* ---------------- 遥控调试 ---------------- */
@@ -369,13 +327,14 @@ static void AirportDropMissions(void)
     for (uint8_t m = 0; m < AIRPORT_MOTOR_CNT; m++)
     {
         motor_state[m].busy = 0;
+        pull_members[m] = 0;
         motor_state[m].returning = 0;
     }
     for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
     {
-        pad_pull_pending[pad] = 0;
-        pad_pulling[pad] = 0;         /* 放弃进行中的拉回, 否则该 pad 永远不再响应落地 */
-        pad_ignore_landing[pad] = 0;  /* 同步清掉"忽略降落"标记 */
+        airport_drone[pad].departure = DEPART_IDLE;
+        airport_drone[pad].stroke_done = 0;
+        airport_drone[pad].tx_waiting = 0;
     }
 }
 
@@ -393,11 +352,6 @@ static void AirportSetControlMode(uint8_t mode, uint32_t now_ms)
         for (uint8_t i = 0; i < AIRPORT_MOTOR_CNT; i++)
             airport_target_degree[i] = airport_motor_feed.angle_deg[i];
 
-    /* 切回自动: 非自动期间 pad_landed_prev 被同步过, 清零后
-     * 当前仍压在开关上的飞机会补一次上升沿, 正常触发拉回 */
-    if (mode == AIRPORT_CTRL_AUTO)
-        for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
-            pad_landed_prev[pad] = 0;
 }
 
 /* 两个摇杆 4 通道各控制一台电机, 杆量积分成目标角 */
@@ -441,14 +395,13 @@ static void AirportPadSwitchInit(void)
 {
     PadSwitch_Init_Config_s switch_config = {.GPIOx = GPIOE, .active_level = 0, .debounce_count = 3};
 
-    switch_config.GPIO_Pin = SW0_Pin; airport_pad_switch[0] = PadSwitchRegister(&switch_config);
-    switch_config.GPIO_Pin = SW1_Pin; airport_pad_switch[1] = PadSwitchRegister(&switch_config);
-    switch_config.GPIO_Pin = SW2_Pin; airport_pad_switch[2] = PadSwitchRegister(&switch_config);
-    switch_config.GPIO_Pin = SW3_Pin; airport_pad_switch[3] = PadSwitchRegister(&switch_config);
-    switch_config.GPIO_Pin = SW4_Pin; airport_pad_switch[4] = PadSwitchRegister(&switch_config);
-    switch_config.GPIO_Pin = SW5_Pin; airport_pad_switch[5] = PadSwitchRegister(&switch_config);
-    switch_config.GPIO_Pin = SW6_Pin; airport_pad_switch[6] = PadSwitchRegister(&switch_config);
-    switch_config.GPIO_Pin = SW7_Pin; airport_pad_switch[7] = PadSwitchRegister(&switch_config);
+    /* 每个象限仅接原第一路：PE4、PE7、PE10、PE13。 */
+    static const uint16_t pins[AIRPORT_DRONE_CNT] = {SW0_Pin, SW2_Pin, SW4_Pin, SW6_Pin};
+    for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; ++i)
+    {
+        switch_config.GPIO_Pin = pins[i];
+        airport_pad_switch[i] = PadSwitchRegister(&switch_config);
+    }
 }
 
 static void AirportDroneInit(void)
@@ -480,11 +433,15 @@ static void AirportPollAircraft(uint32_t now_ms)
         /* 记录飞机当前存的任务号: 派单时避开它, 防止机场重启后复号导致飞机不认新任务 */
         drone->reported_mission_id = message.mission_id;
 
-        /* 收到整包 = 飞机正在库内通信(上电时已在库的飞机也由此确认入库) */
-        if (drone->state == AIRPORT_DRONE_CHARGING || drone->state == AIRPORT_DRONE_READY)
-            pad_docked[drone->pad_id] = 1;
-
-        if (!pad_docked[drone->pad_id])
+        /* 只消费新有效帧。推出期间触点可能尚未断开，不据此判定返航。 */
+        if (drone->state != AIRPORT_DRONE_PUSHOUT)
+        {
+            pad_docked[i] = 1;
+            drone->launched_ms = 0;
+            if (drone->state != AIRPORT_DRONE_READY)
+                drone->state = AIRPORT_DRONE_CHARGING;
+        }
+        if (!pad_docked[i])
             continue;
 
         drone->last_rx_ms = now_ms ? now_ms : 1;
@@ -520,25 +477,9 @@ static void AirportPollAircraft(uint32_t now_ms)
     }
 }
 
-/* 拉回到位(入库) -> 充电; 推出行程完成时已在 MotorTick 中置 FLYING.
- * 超时判失联(LOST)的飞机如果后来返回入库, 同样恢复为充电. */
-static void AirportUpdateDroneStates(void)
-{
-    for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
-    {
-        AirportDrone_t *drone = &airport_drone[pad];
-        if (!pad_docked[pad])
-            continue;
-        if (drone->state == AIRPORT_DRONE_FLYING || drone->state == AIRPORT_DRONE_LOST)
-        {
-            drone->state = AIRPORT_DRONE_CHARGING;
-            drone->launched_ms = 0;
-        }
-    }
-}
 
 /* 飞行超时: 起飞后超过 单架次时长+降落余量 仍未归库 -> 判失联, 释放波次.
- * 失联飞机若之后返回, 由 AirportUpdateDroneStates 恢复为充电. */
+ * 失联飞机仍可通过降落开关或新触点帧恢复。 */
 static void AirportUpdateFlightTimeout(uint32_t now_ms)
 {
     uint32_t timeout_ms =
@@ -562,11 +503,12 @@ static void AirportUpdateFlightTimeout(uint32_t now_ms)
     }
 }
 
-/* 本波次是否还有飞机在外(推出中/飞行中): 有则不派下一波 */
+/* 推出、飞行及等待/执行回收均占用本波次。 */
 static uint8_t AirportWaveOut(void)
 {
     for (uint8_t i = 0; i < AIRPORT_DRONE_CNT; i++)
-        if (airport_drone[i].state == AIRPORT_DRONE_PUSHOUT ||
+        if (airport_drone[i].state == AIRPORT_DRONE_HAULBACK ||
+            airport_drone[i].state == AIRPORT_DRONE_PUSHOUT ||
             airport_drone[i].state == AIRPORT_DRONE_FLYING)
             return 1;
     return 0;
@@ -579,6 +521,12 @@ static void AirportUpdateCharging(uint32_t now_ms)
     {
         AirportDrone_t *drone = &airport_drone[i];
 
+        if (tx_fault_mask & (1u << i))
+        {
+            if ((uint32_t)(now_ms - drone->tx_since_ms) < AIRPORT_TX_BACKOFF_MS)
+                continue;
+            tx_fault_mask &= (uint8_t)~(1u << i);
+        }
         if (drone->state == AIRPORT_DRONE_READY)
         {
             /* READY 需持续有在库新电压证据; 断联/电压不足/无有效读数即回充电 */
@@ -634,6 +582,8 @@ static void AirportAssignDrone(AirportDrone_t *drone, uint8_t target_pos, uint8_
     drone->mission_id = mission_seq;
     drone->result_cleared = 0;
     drone->state = AIRPORT_DRONE_PUSHOUT; /* 直接进入推出, 不等飞机确认 */
+    drone->stroke_done = 0;
+    drone->tx_waiting = 0;
     drone->push_started = 0;
     drone->last_push_cmd_ms = 0;
     drone->launched_ms = 0;
@@ -665,7 +615,7 @@ static void AirportDriveMissions(uint32_t now_ms)
     {
         AirportDrone_t *drone = &airport_drone[i];
 
-        if (drone->state != AIRPORT_DRONE_PUSHOUT)
+        if (drone->state != AIRPORT_DRONE_PUSHOUT || drone->stroke_done)
             continue;
 
         if (!drone->push_started)
@@ -690,7 +640,10 @@ static void AirportDriveMissions(uint32_t now_ms)
                 continue;
             }
             if (!AirportCanPush(drone->pad_id))
+            {
+                drone->tx_waiting = 0;
                 continue; /* 推出电机忙, 下一轮再试 */
+            }
         }
 
         uint8_t motor = AirportPushMotor(drone->pad_id);
@@ -706,7 +659,26 @@ static void AirportDriveMissions(uint32_t now_ms)
             assign.hit_count = drone->mission.max_attempts;
             /* 只要求本地 DMA 接受首帧，不增加飞机端 ACK。 */
             if (AircraftCommSend(aircraft_link[i], &assign) != 0)
+            {
+                if (drone->push_started)
+                    continue; /* 重发失败不取消已经开始的机械动作 */
+                if (!drone->tx_waiting)
+                {
+                    drone->tx_waiting = 1;
+                    drone->tx_since_ms = now_ms;
+                }
+                else if ((uint32_t)(now_ms - drone->tx_since_ms) >= AIRPORT_TX_TIMEOUT_MS)
+                {
+                    tx_fault_mask |= (uint8_t)(1u << i);
+                    drone->tx_waiting = 0;
+                    drone->tx_since_ms = now_ms;
+                    drone->mission_id = 0;
+                    drone->charge_reached_ms = 0;
+                    drone->state = AIRPORT_DRONE_CHARGING;
+                }
                 continue;
+            }
+            drone->tx_waiting = 0;
             drone->last_push_cmd_ms = now_ms;
             if (!drone->push_started)
             {
@@ -796,6 +768,7 @@ static void AirportFillFeedback(void)
     }
     airport_feedback_data.wave = (uint8_t)plan.wave;
     airport_feedback_data.motor_fault_mask = airport_motor_cmd.fault_mask;
+    airport_feedback_data.tx_fault_mask = tx_fault_mask;
     airport_feedback_data.motion_blocked = airport_motor_cmd.stop;
 }
 
@@ -860,13 +833,11 @@ void AirportCmdTask(void)
     }
     AirportSetControlMode(control_mode, now_ms);
 
-    /* 1) 停机开关: 只检测“落地/离开”事件并触发拉回/推出时序;
-     *    飞机刚接触开关时还没入库, 此时不通信, 通信与充电由拉回到位(pad_docked)决定 */
+    /* 每个象限一个起降开关，先去抖再由当前动作解释。 */
     PadSwitchScan();
 
-    /* 2) 停靠飞机回包: 只有拉回到位后才会收到整包, 据此更新电池/结算任务 */
+    /* 触点可能在行程结束前接通。 */
     AirportPollAircraft(now_ms);
-    AirportUpdateDroneStates();
     AirportUpdateCharging(now_ms);
 
     if (control_mode == AIRPORT_CTRL_AUTO)
@@ -874,7 +845,6 @@ void AirportCmdTask(void)
         /* 3) 裁判感知 + 落地拉回 + 电机动作 */
         AirportDispatchUpdate(HAL_GetTick()); /* 与裁判 ISR 使用同一时基 */
         AirportMotorTick(now_ms);
-        AirportUpdateFlightTimeout(now_ms);
 
         if (AirportFaultMask())
         {
@@ -884,15 +854,13 @@ void AirportCmdTask(void)
         else
         {
             AirportUpdateLandingSwitches(now_ms);
+            AirportUpdateFlightTimeout(now_ms);
             AirportPlanMissions(now_ms);
             AirportDriveMissions(now_ms);
         }
     }
     else
     {
-        /* 遥控/无力: 同步落地开关状态但不触发自动拉回 */
-        for (uint8_t pad = 0; pad < AIRPORT_DRONE_CNT; pad++)
-            pad_landed_prev[pad] = AirportPadLanded(pad);
 
         if (control_mode == AIRPORT_CTRL_MANUAL && airport_rc != NULL)
             AirportManualDrive(now_ms);

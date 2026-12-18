@@ -39,6 +39,7 @@ typedef struct
     uint8_t wave;
     uint8_t motor_fault_mask;
     uint8_t motion_blocked;
+    uint8_t tx_fault_mask; /* 位0~3：对应飞机首帧提交超时 */
 } Airport_Upload_Data_s;
 
 /* 任务单(对应决策规范 6.4) */
@@ -60,6 +61,14 @@ typedef struct
     int32_t  target_xyz_mm[3];
 } MissionAssign_t;
 
+typedef enum
+{
+    DEPART_IDLE,
+    DEPART_WAIT_PRESS,
+    DEPART_WAIT_RELEASE,
+    DEPART_RELEASED
+} AirportDeparture_e;
+
 /* 无人机实例 */
 typedef struct
 {
@@ -72,7 +81,11 @@ typedef struct
     uint32_t last_rx_ms;        /* 最近一次收到飞机整包的时刻(0=未收到) */
 
     uint32_t charge_reached_ms; /* 首次达到可飞电压的时刻(0=未达到) */
-    uint32_t launched_ms;       /* 推出完成(起飞)时刻, 用于飞行超时判断(0=未起飞) */
+    uint32_t launched_ms;       /* 推出完成且起降开关压下后释放 */
+    AirportDeparture_e departure;
+    uint8_t stroke_done;
+    uint8_t tx_waiting;
+    uint32_t tx_since_ms;
     uint8_t  last_result;       /* 飞机回传的上一任务结果(AircraftMissionResult_e) */
     uint8_t  result_cleared;    /* 下发新任务后已观察到飞机的 result=0 */
     uint8_t  push_started;      /* 推出电机已启动 */
